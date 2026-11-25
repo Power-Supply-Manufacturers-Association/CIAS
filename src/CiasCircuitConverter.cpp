@@ -21,6 +21,73 @@ std::string num(double v) {
     return os.str();
 }
 
+// Junction-capacitance model the model-less diode .model card uses: the SPICE depletion law
+// C_j(V) = CJO / (1 - V/VJ)^M, V the forward bias, so at a reverse bias V_R it is
+// C_j(V_R) = CJO / (1 + V_R/VJ)^M. VJ and M are written explicitly on the card (they are
+// ngspice's own defaults, VJ = 1 V and M = 0.5, an abrupt junction), so the card does not depend
+// on a simulator default and CJO is computed against the very law the simulator evaluates.
+constexpr double kDiodeJunctionPotential = 1.0;   // VJ [V]
+constexpr double kDiodeGradingCoefficient = 0.5;  // M  [-]
+
+// A stated junction capacitance, with the reverse bias it is stated at (absent = not stated).
+struct StatedJunctionCapacitance {
+    double cj;
+    std::optional<double> vr;
+    std::string source;   // where it was read, for error messages
+};
+
+// Read junctionCapacitance / junctionCapacitanceVr from `block` (a datasheet electrical block or a
+// diode design-requirements block). Absent capacitance = nullopt; anything present but malformed
+// (not a number, C_j <= 0, V_R < 0) throws. `vrRequired` = the block's contract states V_R with
+// every C_j (the SAS design requirement's dependentRequired); a missing V_R then throws too.
+std::optional<StatedJunctionCapacitance> read_junction_capacitance(const json& block,
+                                                                   const std::string& where,
+                                                                   const std::string& comp,
+                                                                   bool vrRequired) {
+    auto number = [&](const char* key) -> std::optional<double> {
+        if (!block.contains(key)) return std::nullopt;
+        const json& v = block.at(key);
+        if (!v.is_number())
+            throw std::runtime_error("CiasCircuitConverter: diode '" + comp + "' " + where + "." +
+                                     key + " is not a number: " + v.dump());
+        return v.get<double>();
+    };
+    const auto cj = number("junctionCapacitance");
+    const auto vr = number("junctionCapacitanceVr");
+    if (!cj) return std::nullopt;
+    if (!(*cj > 0.0) || !std::isfinite(*cj))
+        throw std::runtime_error("CiasCircuitConverter: diode '" + comp + "' " + where +
+                                 ".junctionCapacitance must be > 0 F, got " + num(*cj));
+    if (vr && (!(*vr >= 0.0) || !std::isfinite(*vr)))
+        throw std::runtime_error("CiasCircuitConverter: diode '" + comp + "' " + where +
+                                 ".junctionCapacitanceVr must be >= 0 V, got " + num(*vr));
+    if (vrRequired && !vr)
+        throw std::runtime_error("CiasCircuitConverter: diode '" + comp + "' " + where +
+                                 ".junctionCapacitance has no junctionCapacitanceVr — the reverse bias "
+                                 "it is stated at is required with it");
+    return StatedJunctionCapacitance{*cj, vr, where};
+}
+
+// The junction-capacitance parameters of a model-less diode card: a selected part's datasheet value
+// (electrical.junctionCapacitance) wins; else the design requirement (inputs.designRequirements.
+// junctionCapacitance, a design value for a diode that is not selected yet). The value is stated at
+// V_R, so CJO = C_j(V_R) * (1 + V_R/VJ)^M, and the card then has exactly C_j at V_R.
+// A datasheet C_j with no V_R is emitted as the zero-bias CJO, as it was before V_R was honoured.
+// Returns "" when no capacitance is stated.
+std::string diode_junction_capacitance_params(const json* elec, const json& doc, const std::string& comp) {
+    std::optional<StatedJunctionCapacitance> s;
+    if (elec)
+        s = read_junction_capacitance(*elec, "manufacturerInfo.datasheetInfo.electrical", comp, false);
+    if (!s && doc.contains("inputs") && doc.at("inputs").is_object()
+        && doc.at("inputs").contains("designRequirements"))
+        s = read_junction_capacitance(doc.at("inputs").at("designRequirements"),
+                                      "inputs.designRequirements", comp, true);
+    if (!s) return "";
+    const double vr = s->vr.value_or(0.0);   // only a datasheet block can lack V_R (see above)
+    const double cjo = s->cj * std::pow(1.0 + vr / kDiodeJunctionPotential, kDiodeGradingCoefficient);
+    return " CJO=" + num(cjo) + " VJ=" + num(kDiodeJunctionPotential) + " M=" + num(kDiodeGradingCoefficient);
+}
+
 // Net node name for a connection: a net exposed at a brick port takes the port name, else the
 // connection's own (brick-local) name. A net exposed at TWO ports is an error: one net can carry
 // only one node name, and silently picking one leaves the other .subckt header port dangling.
@@ -445,20 +512,23 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                     // exponential, N=1): IS = i0·exp(-Vf/Vt). Ideal diode (Vf=0.8334 @ 1 A) ⇒
                     // IS=1e-14 = MKF DIDEAL; a realized part uses its resolved Vf plus any parasitics.
                     // No forwardVoltage at all ⇒ the canonical DIDEAL constant directly.
+                    // Junction capacitance: the bound part's datasheet value, else the design
+                    // requirement, converted to CJO at the stated reverse bias (both branches: an
+                    // ideal-forward diode with a design C_j still gets its capacitance).
+                    const std::string cjParams = diode_junction_capacitance_params(elec, d, c.name);
                     if (auto vf = optnum("forwardVoltage")) {
                         const double Vt = 0.025852;   // ngspice 27 °C thermal voltage
                         const double i0 = optnum("forwardVoltageAt").value_or(1.0);
                         const double isat = i0 * std::exp(-*vf / Vt);
                         std::ostringstream m;
-                        m << ".model " << model << " D(IS=" << num(isat) << " N=1 RS=1e-6";
-                        if (auto cj  = optnum("junctionCapacitance")) m << " CJO=" << num(*cj);
+                        m << ".model " << model << " D(IS=" << num(isat) << " N=1 RS=1e-6" << cjParams;
                         if (auto trr = optnum("reverseRecoveryTime"))  m << " TT="  << num(*trr);
                         if (auto bv  = optnum("breakdownVoltage"))     m << " BV="  << num(*bv);
                         else if (auto rv = optnum("reverseVoltage"))   m << " BV="  << num(*rv);
                         m << ")";
                         body << m.str() << "\n";
                     } else {
-                        body << ".model " << model << " D(IS=1e-14 N=1 RS=1e-6)\n";
+                        body << ".model " << model << " D(IS=1e-14 N=1 RS=1e-6" << cjParams << ")\n";
                     }
                 } else {
                     throw std::runtime_error(

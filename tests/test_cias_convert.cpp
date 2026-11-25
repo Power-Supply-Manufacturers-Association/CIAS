@@ -1173,3 +1173,87 @@ TEST_CASE("magnetic: a part stating nothing at all throws, naming where it looke
                                   json{{"manufacturerInfo", json{{"name", "ACME"}}}}}})),
         ContainsSubstring("states no inductance"));
 }
+
+// ---------------------------------------------------------------------------
+// Diode junction capacitance: stated at a reverse bias V_R, emitted as the CJO that gives that
+// value at V_R under the card's own law C_j(V_R) = CJO / (1 + V_R/VJ)^M (VJ, M written on it).
+// ---------------------------------------------------------------------------
+namespace {
+json one_diode_circuit(const json& diodeDoc) {
+    return {{"name", "d1"},
+            {"ports", json::array({{{"name", "a"}}, {{"name", "k"}}})},
+            {"components", json::array({{{"name", "D1"}, {"data", diodeDoc}}})},
+            {"connections", json::array({pin_port_net("na", "D1", "anode", "a"),
+                                         pin_port_net("nk", "D1", "cathode", "k")})}};
+}
+// The .model card's parameter `key` (e.g. "CJO") as a number; throws if absent.
+double card_param(const std::string& net, const std::string& key) {
+    const auto at = net.find(" " + key + "=");
+    if (at == std::string::npos) throw std::runtime_error("no " + key + " in: " + net);
+    return std::stod(net.substr(at + key.size() + 2));
+}
+double cj_at_reverse_bias(const std::string& net, double vr) {
+    return card_param(net, "CJO") / std::pow(1.0 + vr / card_param(net, "VJ"), card_param(net, "M"));
+}
+} // namespace
+
+TEST_CASE("diode design-requirement junction capacitance holds at its stated reverse bias", "[cias][cj]") {
+    json diode = {{"semiconductor", {{"diode", json::object()}}},
+                  {"inputs", {{"designRequirements", {{"deviceType", "diode"},
+                                                      {"junctionCapacitance", 100e-12},
+                                                      {"junctionCapacitanceVr", 10.0}}}}}};
+    const std::string net = emit(one_diode_circuit(diode));
+    // Ideal forward characteristic (no electrical block) and the requirement's capacitance.
+    CHECK_THAT(net, ContainsSubstring(".model D_D1 D(IS=1e-14 N=1 RS=1e-6 CJO="));
+    CHECK(std::abs(cj_at_reverse_bias(net, 10.0) / 100e-12 - 1.0) < 1e-8);
+    CHECK(std::abs(card_param(net, "CJO") / (100e-12 * std::sqrt(11.0)) - 1.0) < 1e-8);
+    // Zero bias is the CJO itself, i.e. NOT the stated 100 pF.
+    CHECK(card_param(net, "CJO") > 300e-12);
+}
+
+TEST_CASE("datasheet junction capacitance honours junctionCapacitanceVr and wins over the requirement",
+          "[cias][cj]") {
+    json diode = {{"semiconductor", {{"diode", {{"manufacturerInfo", {{"name", "Vendor"},
+                      {"datasheetInfo", {{"electrical", {{"forwardVoltage", 1.0},
+                                                         {"forwardVoltageAt", 8.0},
+                                                         {"junctionCapacitance", 70e-12},
+                                                         {"junctionCapacitanceVr", 4.0}}}}}}}}}}},
+                  {"inputs", {{"designRequirements", {{"deviceType", "diode"},
+                                                      {"junctionCapacitance", 100e-12},
+                                                      {"junctionCapacitanceVr", 10.0}}}}}};
+    const std::string net = emit(one_diode_circuit(diode));
+    CHECK(std::abs(cj_at_reverse_bias(net, 4.0) / 70e-12 - 1.0) < 1e-8);
+}
+
+TEST_CASE("datasheet junction capacitance without a stated bias is the zero-bias CJO", "[cias][cj]") {
+    json diode = {{"semiconductor", {{"diode", {{"manufacturerInfo", {{"name", "Vendor"},
+                      {"datasheetInfo", {{"electrical", {{"forwardVoltage", 1.0},
+                                                         {"junctionCapacitance", 50e-12}}}}}}}}}}}};
+    const std::string net = emit(one_diode_circuit(diode));
+    CHECK(std::abs(card_param(net, "CJO") / 50e-12 - 1.0) < 1e-8);
+}
+
+TEST_CASE("no stated junction capacitance emits no CJO", "[cias][cj]") {
+    json diode = {{"semiconductor", {{"diode", json::object()}}},
+                  {"inputs", {{"designRequirements", {{"deviceType", "diode"}}}}}};
+    const std::string net = emit(one_diode_circuit(diode));
+    CHECK_THAT(net, ContainsSubstring(".model D_D1 D(IS=1e-14 N=1 RS=1e-6)"));
+}
+
+TEST_CASE("malformed junction capacitance throws", "[cias][cj]") {
+    auto req = [](json dr) {
+        dr["deviceType"] = "diode";
+        return json{{"semiconductor", {{"diode", json::object()}}},
+                    {"inputs", {{"designRequirements", dr}}}};
+    };
+    // A requirement C_j must state its bias (SAS dependentRequired).
+    CHECK_THROWS_WITH(emit(one_diode_circuit(req({{"junctionCapacitance", 100e-12}}))),
+                      ContainsSubstring("junctionCapacitanceVr"));
+    CHECK_THROWS(emit(one_diode_circuit(req({{"junctionCapacitance", 0.0}, {"junctionCapacitanceVr", 10.0}}))));
+    CHECK_THROWS(emit(one_diode_circuit(req({{"junctionCapacitance", "100p"}, {"junctionCapacitanceVr", 10.0}}))));
+    CHECK_THROWS(emit(one_diode_circuit(req({{"junctionCapacitance", 1e-10}, {"junctionCapacitanceVr", -1.0}}))));
+    json ds = {{"semiconductor", {{"diode", {{"manufacturerInfo", {{"name", "Vendor"},
+                  {"datasheetInfo", {{"electrical", {{"forwardVoltage", 1.0},
+                                                     {"junctionCapacitance", -5e-12}}}}}}}}}}}};
+    CHECK_THROWS(emit(one_diode_circuit(ds)));
+}
