@@ -1257,3 +1257,71 @@ TEST_CASE("malformed junction capacitance throws", "[cias][cj]") {
                                                      {"junctionCapacitance", -5e-12}}}}}}}}}}}};
     CHECK_THROWS(emit(one_diode_circuit(ds)));
 }
+
+// ═══ ABT #2705: model-less BJT (Q card + Gummel-Poon .model from the record) ═══════════════════════
+namespace {
+json one_bjt_circuit(const json& bjtDoc) {
+    return {{"name", "q1"},
+            {"ports", json::array({{{"name", "c"}}, {{"name", "b"}}, {{"name", "e"}}})},
+            {"components", json::array({{{"name", "Q1"}, {"data", bjtDoc}}})},
+            {"connections", json::array({pin_port_net("nc", "Q1", "collector", "c"),
+                                         pin_port_net("nb", "Q1", "base", "b"),
+                                         pin_port_net("ne", "Q1", "emitter", "e")})}};
+}
+// The atom SAS's bjt leaf builds for Central's CMPT3904 (TAS/data/bjts.ndjson, part + electrical verbatim).
+json cmpt3904_atom() {
+    return json::parse(R"JSON({"semiconductor": {"bjt": {"manufacturerInfo": {"name": "Central Semiconductor",
+        "datasheetInfo": {"part": {"partNumber": "CMPT3904", "case": "SOT-23 (TO-236AB)", "package": "SOT-23 (TO-236AB)",
+            "subType": "npn", "technology": "Si"},
+          "electrical": {"collectorCurrent": 0.2, "powerDissipation": 0.35, "collectorEmitterVoltage": 40.0,
+            "dcCurrentGain": {"minimum": 100.0, "maximum": 350.0}, "saturationVoltage": 0.2,
+            "transitionFrequency": 300000000.0, "saturationVoltageIc": 0.01, "dcCurrentGainIc": 0.01}}}}},
+        "inputs": {"designRequirements": {"deviceType": "bjt"}}})JSON");
+}
+const double kIdealIs = 1.0 * std::exp(-0.8334 / 0.025852);   // SAS's ideal diode junction (MKF DIDEAL)
+} // namespace
+
+TEST_CASE("model-less BJT CMPT3904: Q card + NPN card with IS, BF, RC, TF from the record", "[cias][bjt][abt2705]") {
+    const std::string net = emit(one_bjt_circuit(cmpt3904_atom()));
+    CHECK_THAT(net, ContainsSubstring("QQ1 c b e Q_Q1\n"));
+    CHECK_THAT(net, ContainsSubstring(".model Q_Q1 NPN("));
+    const auto is = net.find("NPN(IS=");
+    REQUIRE(is != std::string::npos);
+    CHECK(std::abs(std::stod(net.substr(is + 7)) / kIdealIs - 1.0) < 1e-8);
+    CHECK(card_param(net, "BF") == 225.0);                                       // (100 + 350) / 2
+    CHECK(std::abs(card_param(net, "RC") - 20.0) < 1e-9);                        // 0.2 V / 10 mA
+    CHECK(std::abs(card_param(net, "TF") / (1.0 / (2 * M_PI * 3e8)) - 1.0) < 1e-8);
+}
+
+TEST_CASE("model-less BJT states only what the record states", "[cias][bjt][abt2705]") {
+    json a = cmpt3904_atom();
+    auto& el = a["semiconductor"]["bjt"]["manufacturerInfo"]["datasheetInfo"]["electrical"];
+    el.erase("transitionFrequency");
+    el.erase("saturationVoltageIc");   // Vce(sat) without its Ic: no RC
+    const std::string net = emit(one_bjt_circuit(a));
+    CHECK_THAT(net, !ContainsSubstring(" RC="));
+    CHECK_THAT(net, !ContainsSubstring(" TF="));
+    a["semiconductor"]["bjt"]["manufacturerInfo"]["datasheetInfo"]["part"]["subType"] = "pnp";
+    CHECK_THAT(emit(one_bjt_circuit(a)), ContainsSubstring(".model Q_Q1 PNP("));
+}
+
+TEST_CASE("model-less BJT without polarity or h_FE throws; a seed needs both requirements", "[cias][bjt][abt2705]") {
+    json noGain = cmpt3904_atom();
+    noGain["semiconductor"]["bjt"]["manufacturerInfo"]["datasheetInfo"]["electrical"].erase("dcCurrentGain");
+    CHECK_THROWS_WITH(emit(one_bjt_circuit(noGain)), ContainsSubstring("dcCurrentGain"));
+    json noPol = cmpt3904_atom();
+    noPol["semiconductor"]["bjt"]["manufacturerInfo"]["datasheetInfo"]["part"].erase("subType");
+    CHECK_THROWS_WITH(emit(one_bjt_circuit(noPol)), ContainsSubstring("subType"));
+
+    json seed = {{"semiconductor", {{"bjt", json::object()}}},
+                 {"inputs", {{"designRequirements", {{"deviceType", "bjt"}, {"polarity", "npn"},
+                                                     {"minimumDcCurrentGain", 80}}}}}};
+    const std::string net = emit(one_bjt_circuit(seed));
+    CHECK_THAT(net, ContainsSubstring(".model Q_Q1 NPN("));
+    CHECK(card_param(net, "BF") == 80.0);
+    CHECK_THAT(net, !ContainsSubstring(" RC="));
+    json seedNoPol = seed; seedNoPol["inputs"]["designRequirements"].erase("polarity");
+    CHECK_THROWS_WITH(emit(one_bjt_circuit(seedNoPol)), ContainsSubstring("polarity"));
+    json seedNoGain = seed; seedNoGain["inputs"]["designRequirements"].erase("minimumDcCurrentGain");
+    CHECK_THROWS_WITH(emit(one_bjt_circuit(seedNoGain)), ContainsSubstring("minimumDcCurrentGain"));
+}

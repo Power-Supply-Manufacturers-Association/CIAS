@@ -88,6 +88,72 @@ std::string diode_junction_capacitance_params(const json* elec, const json& doc,
     return " CJO=" + num(cjo) + " VJ=" + num(kDiodeJunctionPotential) + " M=" + num(kDiodeGradingCoefficient);
 }
 
+// ── Model-less BJT (ABT #2705) ──────────────────────────────────────────────────────────────────
+// The ideal junction: the same saturation current as the ideal diode SAS stamps (SAS::IDEAL_DIODE_VF_REF
+// = 0.8334 V at SAS::IDEAL_DIODE_I_REF = 1 A, Vt = SAS::IDEAL_DIODE_VT), IS = I_ref*exp(-Vf_ref/Vt)
+// = 9.99e-15 A, i.e. MKF's DIDEAL. CIAS does not depend on SAS, so the three reference values are
+// restated here; they must stay equal to SasConverter.hpp's.
+constexpr double kIdealJunctionVfRef = 0.8334;    // V   (SAS::IDEAL_DIODE_VF_REF)
+constexpr double kIdealJunctionIRef  = 1.0;       // A   (SAS::IDEAL_DIODE_I_REF)
+constexpr double kIdealJunctionVt    = 0.025852;  // V   (SAS::IDEAL_DIODE_VT, ngspice 27 °C)
+double ideal_junction_is() { return kIdealJunctionIRef * std::exp(-kIdealJunctionVfRef / kIdealJunctionVt); }
+
+// .model card of a BJT that carries no spiceModel: a Gummel-Poon card built ONLY from what the document
+// states. Polarity and h_FE are required (else throw); RC = Vce(sat)/Ic(sat) only when both are stated;
+// TF = 1/(2*pi*fT) only when fT is stated; IS is the ideal junction above. Everything else stays at the
+// simulator's Gummel-Poon defaults, which define the ideal transistor.
+//   - a bound part: manufacturerInfo.datasheetInfo.part.subType + electrical.dcCurrentGain (resolved);
+//   - a seed (no manufacturerInfo): inputs.designRequirements.polarity + minimumDcCurrentGain.
+std::string bjt_model_card(const std::string& model, const json& dev, const json& doc, const std::string& comp) {
+    const std::string who = "CiasCircuitConverter: bjt '" + comp + "'";
+    std::string polarity;
+    double bf = 0;
+    std::ostringstream extra;
+    if (dev.is_object() && dev.contains("manufacturerInfo")) {
+        const json& m = dev.at("manufacturerInfo");
+        if (!m.contains("datasheetInfo") || !m.at("datasheetInfo").contains("electrical"))
+            throw std::runtime_error(who + " has no manufacturerInfo.datasheetInfo.electrical (a per-die part "
+                                     "cannot be one transistor)");
+        const json& ds = m.at("datasheetInfo");
+        const json& el = ds.at("electrical");
+        if (!ds.contains("part") || !ds.at("part").contains("subType"))
+            throw std::runtime_error(who + " has no part.subType (npn/pnp)");
+        polarity = ds.at("part").at("subType").get<std::string>();
+        if (!el.contains("dcCurrentGain"))
+            throw std::runtime_error(who + " has no electrical.dcCurrentGain (h_FE)");
+        bf = PEAS::resolve_dimensional_values(el.at("dcCurrentGain"));
+        if (el.contains("saturationVoltage") && el.contains("saturationVoltageIc")) {
+            const double vce = el.at("saturationVoltage").get<double>();
+            const double ic = el.at("saturationVoltageIc").get<double>();
+            if (!(vce > 0) || !(ic > 0))
+                throw std::runtime_error(who + " has a non-positive saturationVoltage / saturationVoltageIc");
+            extra << " RC=" << num(vce / ic);
+        }
+        if (el.contains("transitionFrequency")) {
+            const double ft = el.at("transitionFrequency").get<double>();
+            if (!(ft > 0)) throw std::runtime_error(who + " has a non-positive transitionFrequency");
+            extra << " TF=" << num(1.0 / (2.0 * 3.14159265358979323846 * ft));
+        }
+    } else {
+        if (!doc.contains("inputs") || !doc.at("inputs").contains("designRequirements"))
+            throw std::runtime_error(who + " is a seed without inputs.designRequirements (polarity, "
+                                     "minimumDcCurrentGain)");
+        const json& dr = doc.at("inputs").at("designRequirements");
+        if (!dr.contains("polarity"))
+            throw std::runtime_error(who + " seed has no designRequirements.polarity");
+        if (!dr.contains("minimumDcCurrentGain"))
+            throw std::runtime_error(who + " seed has no designRequirements.minimumDcCurrentGain");
+        polarity = dr.at("polarity").get<std::string>();
+        bf = dr.at("minimumDcCurrentGain").get<double>();
+    }
+    std::string type;
+    if (polarity == "npn") type = "NPN";
+    else if (polarity == "pnp") type = "PNP";
+    else throw std::runtime_error(who + " polarity '" + polarity + "' is not npn/pnp");
+    if (!(bf > 0)) throw std::runtime_error(who + " h_FE must be > 0, got " + num(bf));
+    return ".model " + model + " " + type + "(IS=" + num(ideal_junction_is()) + " BF=" + num(bf) + extra.str() + ")";
+}
+
 // Net node name for a connection: a net exposed at a brick port takes the port name, else the
 // connection's own (brick-local) name. A net exposed at TWO ports is an error: one net can carry
 // only one node name, and silently picking one leaves the other .subckt header port dangling.
@@ -530,10 +596,16 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                     } else {
                         body << ".model " << model << " D(IS=1e-14 N=1 RS=1e-6" << cjParams << ")\n";
                     }
+                } else if (devKey == "bjt") {
+                    check_pins(c.name, "bjt", {"collector", "base", "emitter"});
+                    body << "Q" << c.name << " " << node_of(c.name, "collector") << " "
+                         << node_of(c.name, "base") << " " << node_of(c.name, "emitter")
+                         << " Q_" << c.name << "\n";
+                    body << bjt_model_card("Q_" + c.name, dev, d, c.name) << "\n";
                 } else {
                     throw std::runtime_error(
                         "CiasCircuitConverter: model-less emission for '" + c.name + "' (" + devKey +
-                        ") is not supported — only mosfet/diode have an ideal realization; a bjt/igbt "
+                        ") is not supported — only mosfet/diode/bjt have a model-less realization; an igbt "
                         "must carry a spiceModel");
                 }
             } else {
