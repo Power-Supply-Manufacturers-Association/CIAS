@@ -132,10 +132,19 @@ TEST_CASE("a diode needs no spiceModel; a bjt does", "[cias]") {
     CHECK_THAT(net, ContainsSubstring(".model"));
 
     // bjt: no ideal realization exists, so it must still refuse rather than invent one.
-    CHECK_THROWS_WITH(emit(circ("bjt", "Q1",
-                                json::array({{"collector", "c"}, {"base", "b"},
-                                             {"emitter", "e"}}))),
-                      ContainsSubstring("must carry a spiceModel"));
+    // Since ABT #2705 a model-less bjt is emitted from the record's own polarity and h_FE; this
+    // seed states neither, so it must refuse with the typed reason naming the missing polarity.
+    const json bjt = circ("bjt", "Q1",
+                          json::array({{"collector", "c"}, {"base", "b"}, {"emitter", "e"}}));
+    bool threw = false;
+    try {
+        emit(bjt);
+    } catch (const CIAS::CiasConversionError& e) {
+        threw = true;
+        CHECK(e.reason() == CIAS::CiasConversionReason::MissingField);
+        CHECK(e.field() == "inputs.designRequirements.polarity");
+    }
+    CHECK(threw);
 }
 
 TEST_CASE("VDMOS mosfet emits a 3-node M card; other models 4-node", "[cias]") {

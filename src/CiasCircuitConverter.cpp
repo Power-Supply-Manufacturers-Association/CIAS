@@ -112,45 +112,60 @@ std::string bjt_model_card(const std::string& model, const json& dev, const json
     if (dev.is_object() && dev.contains("manufacturerInfo")) {
         const json& m = dev.at("manufacturerInfo");
         if (!m.contains("datasheetInfo") || !m.at("datasheetInfo").contains("electrical"))
-            throw std::runtime_error(who + " has no manufacturerInfo.datasheetInfo.electrical (a per-die part "
-                                     "cannot be one transistor)");
+            throw CiasConversionError(CiasConversionReason::MissingField, "manufacturerInfo.datasheetInfo.electrical",
+                                      who + " has no manufacturerInfo.datasheetInfo.electrical (a per-die part "
+                                      "cannot be one transistor)");
         const json& ds = m.at("datasheetInfo");
         const json& el = ds.at("electrical");
         if (!ds.contains("part") || !ds.at("part").contains("subType"))
-            throw std::runtime_error(who + " has no part.subType (npn/pnp)");
+            throw CiasConversionError(CiasConversionReason::MissingField, "manufacturerInfo.datasheetInfo.part.subType",
+                                      who + " has no part.subType (npn/pnp)");
         polarity = ds.at("part").at("subType").get<std::string>();
         if (!el.contains("dcCurrentGain"))
-            throw std::runtime_error(who + " has no electrical.dcCurrentGain (h_FE)");
+            throw CiasConversionError(CiasConversionReason::MissingField,
+                                      "manufacturerInfo.datasheetInfo.electrical.dcCurrentGain",
+                                      who + " has no electrical.dcCurrentGain (h_FE)");
         bf = PEAS::resolve_dimensional_values(el.at("dcCurrentGain"));
         if (el.contains("saturationVoltage") && el.contains("saturationVoltageIc")) {
             const double vce = el.at("saturationVoltage").get<double>();
             const double ic = el.at("saturationVoltageIc").get<double>();
             if (!(vce > 0) || !(ic > 0))
-                throw std::runtime_error(who + " has a non-positive saturationVoltage / saturationVoltageIc");
+                throw CiasConversionError(CiasConversionReason::InvalidValue,
+                                          "manufacturerInfo.datasheetInfo.electrical.saturationVoltage",
+                                          who + " has a non-positive saturationVoltage / saturationVoltageIc");
             extra << " RC=" << num(vce / ic);
         }
         if (el.contains("transitionFrequency")) {
             const double ft = el.at("transitionFrequency").get<double>();
-            if (!(ft > 0)) throw std::runtime_error(who + " has a non-positive transitionFrequency");
+            if (!(ft > 0))
+                throw CiasConversionError(CiasConversionReason::InvalidValue,
+                                          "manufacturerInfo.datasheetInfo.electrical.transitionFrequency",
+                                          who + " has a non-positive transitionFrequency");
             extra << " TF=" << num(1.0 / (2.0 * 3.14159265358979323846 * ft));
         }
     } else {
         if (!doc.contains("inputs") || !doc.at("inputs").contains("designRequirements"))
-            throw std::runtime_error(who + " is a seed without inputs.designRequirements (polarity, "
-                                     "minimumDcCurrentGain)");
+            throw CiasConversionError(CiasConversionReason::MissingField, "inputs.designRequirements",
+                                      who + " is a seed without inputs.designRequirements (polarity, "
+                                      "minimumDcCurrentGain)");
         const json& dr = doc.at("inputs").at("designRequirements");
         if (!dr.contains("polarity"))
-            throw std::runtime_error(who + " seed has no designRequirements.polarity");
+            throw CiasConversionError(CiasConversionReason::MissingField, "inputs.designRequirements.polarity",
+                                      who + " seed has no designRequirements.polarity");
         if (!dr.contains("minimumDcCurrentGain"))
-            throw std::runtime_error(who + " seed has no designRequirements.minimumDcCurrentGain");
+            throw CiasConversionError(CiasConversionReason::MissingField, "inputs.designRequirements.minimumDcCurrentGain",
+                                      who + " seed has no designRequirements.minimumDcCurrentGain");
         polarity = dr.at("polarity").get<std::string>();
         bf = dr.at("minimumDcCurrentGain").get<double>();
     }
     std::string type;
     if (polarity == "npn") type = "NPN";
     else if (polarity == "pnp") type = "PNP";
-    else throw std::runtime_error(who + " polarity '" + polarity + "' is not npn/pnp");
-    if (!(bf > 0)) throw std::runtime_error(who + " h_FE must be > 0, got " + num(bf));
+    else throw CiasConversionError(CiasConversionReason::InvalidValue, "polarity",
+                                   who + " polarity '" + polarity + "' is not npn/pnp");
+    if (!(bf > 0))
+        throw CiasConversionError(CiasConversionReason::InvalidValue, "dcCurrentGain",
+                                  who + " h_FE must be > 0, got " + num(bf));
     return ".model " + model + " " + type + "(IS=" + num(ideal_junction_is()) + " BF=" + num(bf) + extra.str() + ")";
 }
 
