@@ -163,6 +163,91 @@ TEST_CASE("VDMOS mosfet emits a 3-node M card; other models 4-node", "[cias]") {
     CHECK_THAT(emit(mosfet_with("NMOS")), ContainsSubstring("MQ1 d g s s MODEL_Q1"));
 }
 
+// A model-less MOSFET is an ngspice S switch controlled by its own gate-to-SOURCE voltage, with the
+// polarity of its SAS channel (Alf, 2026-12-02). ngspice's switch is on when V(nc+) - V(nc-) > Vt:
+//   nChannel -> nc+ = gate,   nc- = source, Vt = V_GS(th)    (on when Vgs >  Vt)
+//   pChannel -> nc+ = source, nc- = gate,   Vt = |V_GS(th)|  (on when Vgs < -|Vt|)
+// The control never names node 0, so a high-side switch is driven relative to its own source.
+// A part (subType) or seed (designRequirements.channel) that does not state its channel is refused.
+namespace {
+json fet_circuit(const json& dev) {
+    return json{{"name", "sw"},
+                {"ports", json::array({{{"name", "d"}}, {{"name", "g"}}, {{"name", "s"}}})},
+                {"components", json::array({{{"name", "Q1"}, {"data", dev}}})},
+                {"connections", json::array({pin_port_net("nd", "Q1", "drain", "d"),
+                                             pin_port_net("ng", "Q1", "gate", "g"),
+                                             pin_port_net("ns", "Q1", "source", "s")})}};
+}
+json fet_seed(const char* channel) {
+    json dr = {{"deviceType", "mosfet"}};
+    if (channel) dr["channel"] = channel;
+    return {{"semiconductor", {{"mosfet", json::object()}}}, {"inputs", {{"designRequirements", dr}}}};
+}
+json fet_part(const char* subType, double vth, double ron) {
+    json part = json::object();
+    if (subType) part["subType"] = subType;
+    json mi;
+    mi["name"] = "Acme";
+    mi["datasheetInfo"]["part"] = part;
+    mi["datasheetInfo"]["electrical"]["gateThresholdVoltage"]["nominal"] = vth;
+    mi["datasheetInfo"]["electrical"]["onResistance"]["nominal"] = ron;
+    return {{"semiconductor", {{"mosfet", {{"manufacturerInfo", mi}}}}}};
+}
+void check_refused(const json& dev, CIAS::CiasConversionReason reason, const std::string& field) {
+    bool threw = false;
+    try {
+        emit(fet_circuit(dev));
+    } catch (const CIAS::CiasConversionError& e) {
+        threw = true;
+        CHECK(e.reason() == reason);
+        CHECK(e.field() == field);
+    }
+    CHECK(threw);
+}
+}  // namespace
+
+TEST_CASE("a model-less mosfet is switched by its gate-to-source voltage with its channel's polarity",
+          "[cias][mosfet-channel]") {
+    SECTION("nChannel seed: on when V(g) - V(s) > Vt; the ideal Vt is unchanged") {
+        const std::string net = emit(fet_circuit(fet_seed("nChannel")));
+        CHECK_THAT(net, ContainsSubstring("SQ1 d s g s SW_Q1\n"));
+        CHECK_THAT(net, ContainsSubstring(".model SW_Q1 SW(Vt=2.5 Vh=0.5 Ron=0.01 Roff=1e6)"));
+    }
+    SECTION("pChannel seed: on when V(s) - V(g) > |Vt|") {
+        const std::string net = emit(fet_circuit(fet_seed("pChannel")));
+        CHECK_THAT(net, ContainsSubstring("SQ1 d s s g SW_Q1\n"));
+        CHECK_THAT(net, ContainsSubstring(".model SW_Q1 SW(Vt=2.5 Vh=0.5 Ron=0.01 Roff=1e6)"));
+    }
+    SECTION("nChannel part: its own V_GS(th) and R_DS(on)") {
+        const std::string net = emit(fet_circuit(fet_part("nChannel", 3.1, 0.02)));
+        CHECK_THAT(net, ContainsSubstring("SQ1 d s g s SW_Q1\n"));
+        CHECK_THAT(net, ContainsSubstring(".model SW_Q1 SW(Vt=3.1 Vh=0.5 Ron=0.02 Roff=1e6)"));
+    }
+    SECTION("pChannel part: the printed negative V_GS(th) becomes the magnitude on the reversed control") {
+        const std::string net = emit(fet_circuit(fet_part("pChannel", -1.8, 0.05)));
+        CHECK_THAT(net, ContainsSubstring("SQ1 d s s g SW_Q1\n"));
+        CHECK_THAT(net, ContainsSubstring(".model SW_Q1 SW(Vt=1.8 Vh=0.5 Ron=0.05 Roff=1e6)"));
+    }
+    SECTION("the control is referenced to the source, never to node 0") {
+        for (const char* ch : {"nChannel", "pChannel"}) {
+            const std::string net = emit(fet_circuit(fet_seed(ch)));
+            CHECK_THAT(net, !ContainsSubstring(" 0 SW_Q1"));
+        }
+    }
+    SECTION("a seed without designRequirements.channel is refused") {
+        check_refused(fet_seed(nullptr), CIAS::CiasConversionReason::MissingField,
+                      "inputs.designRequirements.channel");
+    }
+    SECTION("a part without part.subType is refused") {
+        check_refused(fet_part(nullptr, 2.0, 0.01), CIAS::CiasConversionReason::MissingField,
+                      "manufacturerInfo.datasheetInfo.part.subType");
+    }
+    SECTION("a powerBlock part is not one switch") {
+        check_refused(fet_part("powerBlock", 2.0, 0.01), CIAS::CiasConversionReason::InvalidValue,
+                      "manufacturerInfo.datasheetInfo.part.subType");
+    }
+}
+
 TEST_CASE("flux behavioral: ngspice sense is port-node-first (H4 sign regression)", "[cias]") {
     json beh = {{"behavioral", {{"nature", "flux"}, {"expression", "0.001*atan(i)"}}},
                 {"inputs", {{"designRequirements", json::object()}}}};

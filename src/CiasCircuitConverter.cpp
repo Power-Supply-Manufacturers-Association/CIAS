@@ -170,6 +170,43 @@ std::string bjt_model_card(const std::string& model, const json& dev, const json
     return ".model " + model + " " + type + "(IS=" + num(ideal_junction_is()) + " BF=" + num(bf) + extra.str() + ")";
 }
 
+// Channel of a model-less MOSFET, which sets the polarity of its gate-to-source switch control.
+// No default: a part or seed that does not state its channel is refused.
+//   - a bound part: manufacturerInfo.datasheetInfo.part.subType (nChannel / pChannel; a powerBlock or a
+//     per-die part without a package subType is not one switch);
+//   - a seed (no manufacturerInfo): inputs.designRequirements.channel.
+enum class MosfetChannel { N, P };
+MosfetChannel mosfet_channel(const json& dev, const json& doc, const std::string& comp) {
+    const std::string who = "CiasCircuitConverter: mosfet '" + comp + "'";
+    std::string channel, field;
+    if (dev.is_object() && dev.contains("manufacturerInfo")) {
+        field = "manufacturerInfo.datasheetInfo.part.subType";
+        const json& m = dev.at("manufacturerInfo");
+        if (!m.is_object() || !m.contains("datasheetInfo") || !m.at("datasheetInfo").is_object()
+            || !m.at("datasheetInfo").contains("part") || !m.at("datasheetInfo").at("part").is_object()
+            || !m.at("datasheetInfo").at("part").contains("subType"))
+            throw CiasConversionError(CiasConversionReason::MissingField, field,
+                                      who + " has no part.subType (nChannel/pChannel): its gate control "
+                                      "polarity is unknown");
+        channel = m.at("datasheetInfo").at("part").at("subType").get<std::string>();
+    } else {
+        field = "inputs.designRequirements.channel";
+        if (!doc.contains("inputs") || !doc.at("inputs").is_object()
+            || !doc.at("inputs").contains("designRequirements")
+            || !doc.at("inputs").at("designRequirements").is_object()
+            || !doc.at("inputs").at("designRequirements").contains("channel"))
+            throw CiasConversionError(CiasConversionReason::MissingField, field,
+                                      who + " seed has no designRequirements.channel (nChannel/pChannel): its "
+                                      "gate control polarity is unknown");
+        channel = doc.at("inputs").at("designRequirements").at("channel").get<std::string>();
+    }
+    if (channel == "nChannel") return MosfetChannel::N;
+    if (channel == "pChannel") return MosfetChannel::P;
+    throw CiasConversionError(CiasConversionReason::InvalidValue, field,
+                              who + " channel '" + channel + "' is not nChannel/pChannel (one switch cannot "
+                              "stand for it)");
+}
+
 // Net node name for a connection: a net exposed at a brick port takes the port name, else the
 // connection's own (brick-local) name. A net exposed at TWO ports is an error: one net can carry
 // only one node name, and silently picking one leaves the other .subckt header port dangling.
@@ -577,13 +614,20 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                     const double ron = optnum("onResistance").value_or(0.01);
                     const double vth = optnum("gateThresholdVoltage").value_or(2.5);
                     const std::string model = "SW_" + c.name;
-                    // vc-switch: Sxxx n+ n- nc+ nc- model. Control is gate-to-GROUND (MKF's
-                    // ground-referenced pwm_ctrl), independent of the power path — so a HIGH-SIDE
-                    // switch (buck etc.) works too; for a low-side switch source==0, so it's identical.
-                    body << "S" << c.name << " " << node_of(c.name, "drain") << " "
-                         << node_of(c.name, "source") << " " << node_of(c.name, "gate") << " 0 "
-                         << model << "\n";
-                    body << ".model " << model << " SW(Vt=" << num(vth) << " Vh=0.5 Ron="
+                    // vc-switch: Sxxx n+ n- nc+ nc- model, controlled by the gate-to-SOURCE voltage
+                    // with the SAS channel's polarity (a real MOSFET's control), so a high-side switch
+                    // must be driven relative to its own source:
+                    //   nChannel: on when V(gate) - V(source) > Vt   -> control nodes (gate, source)
+                    //   pChannel: on when V(gate) - V(source) < -|Vt| -> control nodes (source, gate),
+                    //             threshold |Vt| (the catalogue prints a p-channel V_GS(th) negative).
+                    const MosfetChannel ch = mosfet_channel(dev, d, c.name);
+                    const std::string gate = node_of(c.name, "gate"), source = node_of(c.name, "source");
+                    body << "S" << c.name << " " << node_of(c.name, "drain") << " " << source << " ";
+                    if (ch == MosfetChannel::N) body << gate << " " << source;
+                    else                        body << source << " " << gate;
+                    body << " " << model << "\n";
+                    const double vt = (ch == MosfetChannel::N) ? vth : std::fabs(vth);
+                    body << ".model " << model << " SW(Vt=" << num(vt) << " Vh=0.5 Ron="
                          << num(ron) << " Roff=1e6)\n";
                 } else if (devKey == "diode") {
                     check_pins(c.name, "diode", {"anode", "cathode"});
