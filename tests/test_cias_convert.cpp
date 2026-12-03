@@ -178,9 +178,13 @@ json fet_circuit(const json& dev) {
                                              pin_port_net("ng", "Q1", "gate", "g"),
                                              pin_port_net("ns", "Q1", "source", "s")})}};
 }
+// A seed states the design values it is simulated with (SAS onResistance / gateThresholdVoltage): the ideal
+// switch's 0.01 ohm and 2.5 V, negative for a p-channel (the part-side sign convention).
 json fet_seed(const char* channel) {
     json dr = {{"deviceType", "mosfet"}};
     if (channel) dr["channel"] = channel;
+    dr["onResistance"] = 0.01;
+    dr["gateThresholdVoltage"] = (channel && std::string(channel) == "pChannel") ? -2.5 : 2.5;
     return {{"semiconductor", {{"mosfet", json::object()}}}, {"inputs", {{"designRequirements", dr}}}};
 }
 json fet_part(const char* subType, double vth, double ron) {
@@ -270,9 +274,28 @@ TEST_CASE("a model-less mosfet states its on-resistance and gate threshold; no c
         check_refused(dev, CIAS::CiasConversionReason::InvalidValue,
                       "manufacturerInfo.datasheetInfo.electrical.gateThresholdVoltage");
     }
-    SECTION("a seed (no electrical block) is refused on its on-resistance") {
-        check_refused(fet_seed("nChannel"), CIAS::CiasConversionReason::MissingField,
-                      "manufacturerInfo.datasheetInfo.electrical.onResistance");
+    SECTION("a seed (no electrical block) that states no design on-resistance is refused") {
+        json seed = fet_seed("nChannel");
+        seed["inputs"]["designRequirements"].erase("onResistance");
+        check_refused(seed, CIAS::CiasConversionReason::MissingField, "inputs.designRequirements.onResistance");
+    }
+    SECTION("a seed that states no design gate threshold is refused") {
+        json seed = fet_seed("nChannel");
+        seed["inputs"]["designRequirements"].erase("gateThresholdVoltage");
+        check_refused(seed, CIAS::CiasConversionReason::MissingField,
+                      "inputs.designRequirements.gateThresholdVoltage");
+    }
+    SECTION("a seed whose design gate threshold is not a number is refused") {
+        json seed = fet_seed("nChannel");
+        seed["inputs"]["designRequirements"]["gateThresholdVoltage"] = "2.5";
+        check_refused(seed, CIAS::CiasConversionReason::InvalidValue,
+                      "inputs.designRequirements.gateThresholdVoltage");
+    }
+    SECTION("a seed is simulated with the design values it states") {
+        json seed = fet_seed("nChannel");
+        seed["inputs"]["designRequirements"]["onResistance"] = 0.02;
+        seed["inputs"]["designRequirements"]["gateThresholdVoltage"] = 3.0;
+        CHECK_THAT(emit(fet_circuit(seed)), ContainsSubstring(".model SW_Q1 SW(Vt=3 Vh=0.5 Ron=0.02 Roff=1e6)"));
     }
 }
 
