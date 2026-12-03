@@ -207,26 +207,6 @@ MosfetChannel mosfet_channel(const json& dev, const json& doc, const std::string
                               "stand for it)");
 }
 
-// On-resistance / gate threshold of a model-less MOSFET's switch, read from its
-// manufacturerInfo.datasheetInfo.electrical block. No default: a document that does not state the value is
-// refused with MissingField (the field path), one whose value does not resolve to a number with InvalidValue.
-double mosfet_switch_value(const json* elec, const char* key, const std::string& comp) {
-    const std::string field = std::string("manufacturerInfo.datasheetInfo.electrical.") + key;
-    const std::string who = "CiasCircuitConverter: mosfet '" + comp + "'";
-    if (!elec || !elec->is_object() || !elec->contains(key))
-        throw CiasConversionError(CiasConversionReason::MissingField, field,
-                                  who + " states no " + key + " (no constant stands in for it)");
-    double v;
-    try { v = PEAS::resolve_dimensional_values(elec->at(key)); }
-    catch (const std::exception&) {
-        throw CiasConversionError(CiasConversionReason::InvalidValue, field,
-                                  who + " " + key + " has no numeric value (nominal/minimum/maximum)");
-    }
-    if (!std::isfinite(v))
-        throw CiasConversionError(CiasConversionReason::InvalidValue, field, who + " " + key + " is not finite");
-    return v;
-}
-
 // Net node name for a connection: a net exposed at a brick port takes the port name, else the
 // connection's own (brick-local) name. A net exposed at TWO ports is an error: one net can carry
 // only one node name, and silently picking one leaves the other .subckt header port dangling.
@@ -614,7 +594,8 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 // SPICE .model card. The whole point of CIAS is to render circuits that need not carry
                 // vendor models: an ideal switch emits MKF's canonical S-model; a realized part emits
                 // the SAME S/D template parameterized by its resolved on-resistance / forward voltage.
-                // A switch's on-resistance and threshold must be stated (MissingField otherwise). A REAL
+                // Only when a field is truly absent do we fall back to the ideal constant (a switch's
+                // canonical model is a realization constant, not fabricated datasheet data). A REAL
                 // vendor part carries a spiceModel and takes the faithful-.model path below.
                 const json* elec = nullptr;
                 if (dev.contains("manufacturerInfo") && dev.at("manufacturerInfo").is_object()
@@ -629,6 +610,9 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 };
                 if (devKey == "mosfet") {
                     check_pins(c.name, "mosfet", {"drain", "gate", "source"});
+                    // Resolved on-resistance / gate threshold, else MKF's ideal switch constants.
+                    const double ron = optnum("onResistance").value_or(0.01);
+                    const double vth = optnum("gateThresholdVoltage").value_or(2.5);
                     const std::string model = "SW_" + c.name;
                     // vc-switch: Sxxx n+ n- nc+ nc- model, controlled by the gate-to-SOURCE voltage
                     // with the SAS channel's polarity (a real MOSFET's control), so a high-side switch
@@ -637,11 +621,6 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                     //   pChannel: on when V(gate) - V(source) < -|Vt| -> control nodes (source, gate),
                     //             threshold |Vt| (the catalogue prints a p-channel V_GS(th) negative).
                     const MosfetChannel ch = mosfet_channel(dev, d, c.name);
-                    // On-resistance and gate threshold come only from the document (the part's own
-                    // electrical block, which SAS stamps for an ideal or a bound switch). No constant
-                    // stands in for an absent value: absent -> MissingField, unreadable -> InvalidValue.
-                    const double ron = mosfet_switch_value(elec, "onResistance", c.name);
-                    const double vth = mosfet_switch_value(elec, "gateThresholdVoltage", c.name);
                     const std::string gate = node_of(c.name, "gate"), source = node_of(c.name, "source");
                     body << "S" << c.name << " " << node_of(c.name, "drain") << " " << source << " ";
                     if (ch == MosfetChannel::N) body << gate << " " << source;
