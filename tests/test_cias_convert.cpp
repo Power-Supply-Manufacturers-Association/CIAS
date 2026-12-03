@@ -291,6 +291,20 @@ TEST_CASE("a model-less mosfet states its on-resistance and gate threshold; no c
         check_refused(seed, CIAS::CiasConversionReason::InvalidValue,
                       "inputs.designRequirements.gateThresholdVoltage");
     }
+    SECTION("a bound part without an electrical block is refused, its design values do not stand in") {
+        json dev = fet_part("nChannel", 3.1, 0.02);
+        dev["semiconductor"]["mosfet"]["manufacturerInfo"]["datasheetInfo"].erase("electrical");
+        dev["inputs"]["designRequirements"] = {{"deviceType", "mosfet"}, {"onResistance", 0.01},
+                                               {"gateThresholdVoltage", 2.5}};
+        check_refused(dev, CIAS::CiasConversionReason::MissingField,
+                      "manufacturerInfo.datasheetInfo.electrical.onResistance");
+    }
+    SECTION("a bound part takes its own values even when design values are stated") {
+        json dev = fet_part("nChannel", 3.1, 0.02);
+        dev["inputs"]["designRequirements"] = {{"deviceType", "mosfet"}, {"onResistance", 0.01},
+                                               {"gateThresholdVoltage", 2.5}};
+        CHECK_THAT(emit(fet_circuit(dev)), ContainsSubstring(".model SW_Q1 SW(Vt=3.1 Vh=0.5 Ron=0.02 Roff=1e6)"));
+    }
     SECTION("a seed is simulated with the design values it states") {
         json seed = fet_seed("nChannel");
         seed["inputs"]["designRequirements"]["onResistance"] = 0.02;

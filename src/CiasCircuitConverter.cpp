@@ -227,7 +227,7 @@ double mosfet_switch_value(const json* elec, const char* key, const std::string&
     return v;
 }
 
-// The same value for a model-less MOSFET that has no electrical block (a seed, no part bound): the design value its
+// The same value for a bare model-less MOSFET (a seed, no part bound, no manufacturerInfo): the design value its
 // inputs.designRequirements states (SAS onResistance / gateThresholdVoltage, Alf 2026-12-03). Absent ->
 // MissingField with that field path; not a number -> InvalidValue. There is no default.
 double mosfet_design_value(const json& doc, const char* key, const std::string& comp) {
@@ -237,7 +237,7 @@ double mosfet_design_value(const json& doc, const char* key, const std::string& 
         || !doc.at("inputs").at("designRequirements").is_object()
         || !doc.at("inputs").at("designRequirements").contains(key))
         throw CiasConversionError(CiasConversionReason::MissingField, field,
-                                  who + " has no electrical block and its design requirements state no " + key +
+                                  who + " is bare (no part bound) and its design requirements state no " + key +
                                   " (no constant stands in for it)");
     const json& v = doc.at("inputs").at("designRequirements").at(key);
     if (!v.is_number() || !std::isfinite(v.get<double>()))
@@ -655,14 +655,16 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                     //   pChannel: on when V(gate) - V(source) < -|Vt| -> control nodes (source, gate),
                     //             threshold |Vt| (the catalogue prints a p-channel V_GS(th) negative).
                     const MosfetChannel ch = mosfet_channel(dev, d, c.name);
-                    // On-resistance and gate threshold come only from the document: the part's own
-                    // electrical block (which SAS stamps for an ideal or a bound switch), else, for a seed with
-                    // none, its stated design values. No constant stands in for an absent value: absent ->
+                    // On-resistance and gate threshold come only from the document. A bound part (it carries
+                    // manufacturerInfo) is simulated with its own electrical block at every fidelity (SAS stamps
+                    // it for an ideal or a bound switch); only a bare MOSFET (no part) takes its stated design
+                    // values (Alf 2026-12-03). No constant stands in for an absent value: absent ->
                     // MissingField, unreadable -> InvalidValue.
-                    const double ron = elec ? mosfet_switch_value(elec, "onResistance", c.name)
-                                            : mosfet_design_value(d, "onResistance", c.name);
-                    const double vth = elec ? mosfet_switch_value(elec, "gateThresholdVoltage", c.name)
-                                            : mosfet_design_value(d, "gateThresholdVoltage", c.name);
+                    const bool bound = dev.contains("manufacturerInfo");
+                    const double ron = bound ? mosfet_switch_value(elec, "onResistance", c.name)
+                                             : mosfet_design_value(d, "onResistance", c.name);
+                    const double vth = bound ? mosfet_switch_value(elec, "gateThresholdVoltage", c.name)
+                                             : mosfet_design_value(d, "gateThresholdVoltage", c.name);
                     const std::string gate = node_of(c.name, "gate"), source = node_of(c.name, "source");
                     body << "S" << c.name << " " << node_of(c.name, "drain") << " " << source << " ";
                     if (ch == MosfetChannel::N) body << gate << " " << source;
