@@ -248,6 +248,34 @@ TEST_CASE("a model-less mosfet is switched by its gate-to-source voltage with it
     }
 }
 
+TEST_CASE("a model-less mosfet states its on-resistance and gate threshold; no constant stands in",
+          "[cias][mosfet-switch-values]") {
+    auto without = [](const char* key) {
+        json dev = fet_part("nChannel", 3.1, 0.02);
+        dev["semiconductor"]["mosfet"]["manufacturerInfo"]["datasheetInfo"]["electrical"].erase(key);
+        return dev;
+    };
+    SECTION("a part without electrical.onResistance is refused") {
+        check_refused(without("onResistance"), CIAS::CiasConversionReason::MissingField,
+                      "manufacturerInfo.datasheetInfo.electrical.onResistance");
+    }
+    SECTION("a part without electrical.gateThresholdVoltage is refused") {
+        check_refused(without("gateThresholdVoltage"), CIAS::CiasConversionReason::MissingField,
+                      "manufacturerInfo.datasheetInfo.electrical.gateThresholdVoltage");
+    }
+    SECTION("a part whose gateThresholdVoltage has no nominal/minimum/maximum is refused") {
+        json dev = fet_part("nChannel", 3.1, 0.02);
+        dev["semiconductor"]["mosfet"]["manufacturerInfo"]["datasheetInfo"]["electrical"]["gateThresholdVoltage"] =
+            json::object();
+        check_refused(dev, CIAS::CiasConversionReason::InvalidValue,
+                      "manufacturerInfo.datasheetInfo.electrical.gateThresholdVoltage");
+    }
+    SECTION("a seed (no electrical block) is refused on its on-resistance") {
+        check_refused(fet_seed("nChannel"), CIAS::CiasConversionReason::MissingField,
+                      "manufacturerInfo.datasheetInfo.electrical.onResistance");
+    }
+}
+
 TEST_CASE("flux behavioral: ngspice sense is port-node-first (H4 sign regression)", "[cias]") {
     json beh = {{"behavioral", {{"nature", "flux"}, {"expression", "0.001*atan(i)"}}},
                 {"inputs", {{"designRequirements", json::object()}}}};
