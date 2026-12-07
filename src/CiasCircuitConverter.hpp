@@ -42,22 +42,6 @@ namespace CIAS {
 
 enum class CircuitSimulator { Ngspice, Ltspice, NL5, Simba, Plecs };
 
-// Typed conversion error: callers decide on `reason` (and read `field`, the document path that is
-// missing or invalid), never on the message text, which is for people.
-enum class CiasConversionReason { MissingField, InvalidValue };
-
-class CiasConversionError : public std::runtime_error {
-public:
-    CiasConversionError(CiasConversionReason reason, std::string field, const std::string& message)
-        : std::runtime_error(message), reason_(reason), field_(std::move(field)) {}
-    CiasConversionReason reason() const noexcept { return reason_; }
-    const std::string& field() const noexcept { return field_; }
-
-private:
-    CiasConversionReason reason_;
-    std::string field_;
-};
-
 // Internal SPICE dialect — kept for the emit_peas_cards dispatch.
 enum class SpiceDialect { Ngspice, Ltspice };
 

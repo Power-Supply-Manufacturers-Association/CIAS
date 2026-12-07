@@ -48,7 +48,7 @@ std::optional<StatedJunctionCapacitance> read_junction_capacitance(const json& b
         if (!block.contains(key)) return std::nullopt;
         const json& v = block.at(key);
         if (!v.is_number())
-            throw std::runtime_error("CiasCircuitConverter: diode '" + comp + "' " + where + "." +
+            throw CiasConversionError(CiasConversionReason::InvalidValue, where + "." + key, "CiasCircuitConverter: diode '" + comp + "' " + where + "." +
                                      key + " is not a number: " + v.dump());
         return v.get<double>();
     };
@@ -56,13 +56,13 @@ std::optional<StatedJunctionCapacitance> read_junction_capacitance(const json& b
     const auto vr = number("junctionCapacitanceVr");
     if (!cj) return std::nullopt;
     if (!(*cj > 0.0) || !std::isfinite(*cj))
-        throw std::runtime_error("CiasCircuitConverter: diode '" + comp + "' " + where +
+        throw CiasConversionError(CiasConversionReason::InvalidValue, where + ".junctionCapacitance", "CiasCircuitConverter: diode '" + comp + "' " + where +
                                  ".junctionCapacitance must be > 0 F, got " + num(*cj));
     if (vr && (!(*vr >= 0.0) || !std::isfinite(*vr)))
-        throw std::runtime_error("CiasCircuitConverter: diode '" + comp + "' " + where +
+        throw CiasConversionError(CiasConversionReason::InvalidValue, where + ".junctionCapacitanceVr", "CiasCircuitConverter: diode '" + comp + "' " + where +
                                  ".junctionCapacitanceVr must be >= 0 V, got " + num(*vr));
     if (vrRequired && !vr)
-        throw std::runtime_error("CiasCircuitConverter: diode '" + comp + "' " + where +
+        throw CiasConversionError(CiasConversionReason::MissingField, where + ".junctionCapacitanceVr", "CiasCircuitConverter: diode '" + comp + "' " + where +
                                  ".junctionCapacitance has no junctionCapacitanceVr — the reverse bias "
                                  "it is stated at is required with it");
     return StatedJunctionCapacitance{*cj, vr, where};
@@ -177,7 +177,7 @@ std::string net_node_name(const Connection& conn) {
     for (const auto& ep : conn.endpoints) {
         if (ep.isPortEndpoint()) {
             if (!portName.empty())
-                throw std::runtime_error(
+                throw CiasConversionError(CiasConversionReason::NetAtTwoPorts, "connections." + conn.name,
                     "CiasCircuitConverter: net '" + conn.name + "' is exposed at two ports ('" +
                     portName + "' and '" + ep.port + "') — tie two brick ports together with an "
                     "explicit 0 V source component instead");
@@ -193,13 +193,13 @@ double resolved_at(const json& data, std::initializer_list<const char*> keys, co
     const json* cur = &data;
     for (const char* k : keys) {
         if (!cur->is_object() || !cur->contains(k))
-            throw std::runtime_error("CiasCircuitConverter: missing '" + std::string(k) + "' for " + what);
+            throw CiasConversionError(CiasConversionReason::MissingField, std::string(k), "CiasCircuitConverter: missing '" + std::string(k) + "' for " + what);
         cur = &cur->at(k);
     }
     try {
         return PEAS::resolve_dimensional_values(*cur);
     } catch (const std::exception&) {
-        throw std::runtime_error("CiasCircuitConverter: no numeric value (nominal/minimum/maximum) for " + what);
+        throw CiasConversionError(CiasConversionReason::MissingField, what, "CiasCircuitConverter: no numeric value (nominal/minimum/maximum) for " + what);
     }
 }
 
@@ -272,7 +272,7 @@ double resolved_leaf(const json& v, const std::string& what) {
     try {
         return PEAS::resolve_dimensional_values(v);
     } catch (const std::exception&) {
-        throw std::runtime_error("CiasCircuitConverter: no numeric value for " + what);
+        throw CiasConversionError(CiasConversionReason::MissingField, what, "CiasCircuitConverter: no numeric value for " + what);
     }
 }
 
@@ -352,7 +352,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
             if (!allowed.count(p)) {
                 std::string exp;
                 for (const auto& a : allowed) exp += (exp.empty() ? "" : "/") + a;
-                throw std::runtime_error(
+                throw CiasConversionError(CiasConversionReason::UnknownPin, p,
                     "CiasCircuitConverter: connection references unknown pin '" + p + "' of " +
                     kind + " '" + comp + "' (expected: " + exp + ")");
             }
@@ -386,12 +386,12 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
             // "has no PEAS data object", which reads like the brick is broken and sent
             // more than one reader looking for a defect that was not there (ABT #540).
             if (d.is_string())
-                throw std::runtime_error(
+                throw CiasConversionError(CiasConversionReason::UnresolvedReference, "data",
                     "CiasCircuitConverter: component '" + c.name + "' is an unresolved "
                     "catalogue reference (" + d.get<std::string>() + "). Resolve it to an "
                     "inline PEAS document before emitting — this converter does not read "
                     "part-data files.");
-            throw std::runtime_error(
+            throw CiasConversionError(CiasConversionReason::InvalidValue, "data",
                 "CiasCircuitConverter: component '" + c.name + "' has no PEAS data object");
         }
 
@@ -431,7 +431,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 rv = resolved_at(d, {"inputs", "designRequirements", "resistance"},
                                  "resistor " + c.name);
             if (!rv)
-                throw std::runtime_error(
+                throw CiasConversionError(CiasConversionReason::MissingField, "resistance",
                     "CiasCircuitConverter: resistor '" + c.name + "' states no resistance — "
                     "it has neither a manufacturerInfo.datasheetInfo (modelParams.r or "
                     "electrical.resistance) nor inputs.designRequirements.resistance. "
@@ -512,7 +512,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 cs = resolved_at(d, {"inputs", "designRequirements", "capacitance"},
                                  "capacitor " + c.name);
             if (!cs)
-                throw std::runtime_error(
+                throw CiasConversionError(CiasConversionReason::MissingField, "capacitance",
                     "CiasCircuitConverter: capacitor '" + c.name + "' states no capacitance — "
                     "it has neither a manufacturerInfo.datasheetInfo (modelParams.cs or "
                     "electrical.capacitance) nor inputs.designRequirements.capacitance. "
@@ -546,7 +546,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
             for (const char* k : {"diode", "mosfet", "igbt", "bjt"})
                 if (semi.contains(k)) { devKey = k; break; }
             if (devKey.empty())
-                throw std::runtime_error(
+                throw CiasConversionError(CiasConversionReason::UnsupportedDevice, "semiconductor",
                     "CiasCircuitConverter: semiconductor '" + c.name +
                     "' has no diode/mosfet/igbt/bjt body");
             const json& dev = semi.at(devKey);
@@ -618,7 +618,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                          << " Q_" << c.name << "\n";
                     body << bjt_model_card("Q_" + c.name, dev, d, c.name) << "\n";
                 } else {
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::UnsupportedDevice, "semiconductor." + devKey + ".spiceModel",
                         "CiasCircuitConverter: model-less emission for '" + c.name + "' (" + devKey +
                         ") is not supported — only mosfet/diode/bjt have a model-less realization; an igbt "
                         "must carry a spiceModel");
@@ -649,7 +649,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                         body << " " << node_of(c.name, "source");
                     body << " " << model << "\n";
                 } else {
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::UnsupportedDevice, "semiconductor." + devKey,
                         "CiasCircuitConverter: IGBT primitive emit not supported for '" + c.name + "'");
                 }
 
@@ -710,7 +710,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
             // No migration concern: zero shipped circuits carry the old key (it never could
             // validate), and this converter was its only reader.
             if (mag.contains("modelOutputs"))
-                throw std::runtime_error(
+                throw CiasConversionError(CiasConversionReason::InvalidValue, "magnetic.modelOutputs",
                     "CiasCircuitConverter: magnetic '" + c.name + "' carries modelOutputs, a key "
                     "the MAS magnetic schema forbids; the spiceSubcircuit reference moved to the "
                     "PEAS component's outputs (ABT #947)");
@@ -801,7 +801,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
             else {
                 // Ideal path: one L per winding + pairwise K coupling.
                 if (!dr || !dr->contains("magnetizingInductance"))
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::MissingField, "inductance",
                         "CiasCircuitConverter: magnetic '" + c.name + "' states no inductance — "
                         "it carries no outputs.spiceSubcircuit (a fitted MKF model), no "
                         "manufacturerInfo.datasheetInfo.electrical inductance, and no "
@@ -810,7 +810,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 const double lp = resolved_at(d, {"inputs", "designRequirements", "magnetizingInductance"},
                                               "magnetic " + c.name);
                 if (lp <= 0.0)
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "magnetizingInductance",
                         "CiasCircuitConverter: magnetic '" + c.name +
                         "' has non-positive magnetizingInductance " + num(lp));
                 std::vector<double> ratios;
@@ -837,7 +837,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
 
                 for (size_t i = 0; i < ratios.size(); ++i) {
                     if (ratios[i] == 0.0)
-                        throw std::runtime_error(
+                        throw CiasConversionError(CiasConversionReason::InvalidValue, "turnsRatios",
                             "CiasCircuitConverter: zero turns ratio in magnetic " + c.name);
                     const double ls = lp / (ratios[i] * ratios[i]);
                     const std::string idx = std::to_string(i + 1);
@@ -858,10 +858,10 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                     for (size_t i = 0; i < lks.size() && i + 1 < kToPri.size(); ++i) {
                         const double lk = resolved_leaf(lks[i], "leakage inductance of magnetic " + c.name);
                         if (lk < 0.0)
-                            throw std::runtime_error(
+                            throw CiasConversionError(CiasConversionReason::InvalidValue, "leakageInductance",
                                 "CiasCircuitConverter: negative leakage inductance in magnetic " + c.name);
                         if (lk >= lp)
-                            throw std::runtime_error(
+                            throw CiasConversionError(CiasConversionReason::InvalidValue, "leakageInductance",
                                 "CiasCircuitConverter: leakage inductance >= magnetizing inductance "
                                 "in magnetic '" + c.name + "' (" + num(lk) + " >= " + num(lp) +
                                 ") — corrupt data");
@@ -878,7 +878,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 // than the spelling. (ABT #766, where unifying the two conventions in this
                 // file is proposed as the real fix.)
                 if (indNames.size() > 10)
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::UnsupportedDevice, "turnsRatios",
                         "CiasCircuitConverter: magnetic '" + c.name + "' has " +
                         std::to_string(indNames.size()) +
                         " windings; the K-card name format '<name>_<ij>' concatenates winding "
@@ -903,7 +903,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
             // part must NOT silently become a fabricated ideal block (no-fallbacks rule).
             auto behavioral_of = [&](const json& blk, const char* kind) -> const json& {
                 if (!blk.contains("behavioral") || !blk.at("behavioral").is_object())
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::MissingField, "behavioral",
                         "CiasCircuitConverter: analog " + std::string(kind) + " '" + c.name +
                         "' has no behavioral block — cannot realize a datasheet-only part as an "
                         "ideal element");
@@ -911,7 +911,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
             };
             auto required = [&](const json& b, const char* key, const char* kind) -> double {
                 if (!b.contains(key))
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::MissingField, "behavioral." + std::string(key),
                         "CiasCircuitConverter: analog " + std::string(kind) + " '" + c.name +
                         "' behavioral block is missing required '" + key + "'");
                 return resolved_leaf(b.at(key), std::string(key) + " of " + c.name);
@@ -932,7 +932,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 const double thr  = optional_with_documented_default(b, "threshold", 0.0);
                 const double hyst = optional_with_documented_default(b, "hysteresis", 0.0);
                 if (hyst < 0.0)
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.hysteresis",
                         "CiasCircuitConverter: comparator '" + c.name + "' has negative hysteresis");
                 const std::string inP = node_of(c.name, "inPlus");
                 const std::string inN = node_of(c.name, "inMinus");
@@ -981,7 +981,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 if (b.contains("outputLow"))  lo = resolved_leaf(b.at("outputLow"),  "outputLow of "  + c.name);
                 if (b.contains("outputHigh")) hi = resolved_leaf(b.at("outputHigh"), "outputHigh of " + c.name);
                 if (lo && hi && *lo >= *hi)
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.outputLow",
                         "CiasCircuitConverter: integrator '" + c.name + "' clamp outputLow >= outputHigh");
                 const std::string in   = node_of(c.name, "in");
                 const std::string out  = node_of(c.name, "out");
@@ -1023,7 +1023,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 const json& b = behavioral_of(aas.at("sampleHold"), "sampleHold");
                 auto required_str = [&](const char* key) -> std::string {
                     if (!b.contains(key) || !b.at(key).is_string())
-                        throw std::runtime_error(
+                        throw CiasConversionError(CiasConversionReason::MissingField, "behavioral." + std::string(key),
                             "CiasCircuitConverter: analog sampleHold '" + c.name +
                             "' behavioral block is missing required '" + std::string(key) + "'");
                     return b.at(key).get<std::string>();
@@ -1032,7 +1032,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 const std::string polarity = required_str("polarity");
                 const double thr = required(b, "threshold", "sampleHold");
                 if (polarity != "activeHigh" && polarity != "activeLow")
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.polarity",
                         "CiasCircuitConverter: sampleHold '" + c.name + "' has unknown polarity '" +
                         polarity + "' (expected activeHigh/activeLow)");
                 const std::string in   = node_of(c.name, "in");
@@ -1055,7 +1055,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                     body << "B" << c.name << "_ctl " << ctl << " 0 V="
                          << tern("V(" + lvl + ")-V(" + lvld + ")>0.5", "1", "0") << "\n";
                 } else {
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.mode",
                         "CiasCircuitConverter: sampleHold '" + c.name + "' has unknown mode '" +
                         mode + "' (expected trackWhileActive/sampleOnEdge)");
                 }
@@ -1067,7 +1067,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 body << ".model " << model << " SW(Vt=0.5 Vh=0.2 Ron=1 Roff=1e9)\n";
             }
             else {
-                throw std::runtime_error(
+                throw CiasConversionError(CiasConversionReason::UnsupportedDevice, "analog",
                     "CiasCircuitConverter: analog '" + c.name +
                     "' block type not supported (comparator/multiplier/summer/integrator/"
                     "sampleHold only)");
@@ -1083,26 +1083,26 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
             for (const char* k : {"oscillator", "timer", "latch"})
                 if (tb.contains(k)) { famKey = k; break; }
             if (famKey.empty())
-                throw std::runtime_error(
+                throw CiasConversionError(CiasConversionReason::UnsupportedDevice, "timeBase",
                     "CiasCircuitConverter: timeBase '" + c.name +
                     "' has no oscillator/timer/latch family");
             const json& fam = tb.at(famKey);
             if (!fam.contains("behavioral") || !fam.at("behavioral").is_object())
-                throw std::runtime_error(
+                throw CiasConversionError(CiasConversionReason::MissingField, "behavioral",
                     "CiasCircuitConverter: timeBase " + famKey + " '" + c.name +
                     "' has no behavioral block — cannot realize a datasheet-only part as an "
                     "ideal element");
             const json& b = fam.at("behavioral");
             auto required = [&](const char* key) -> double {
                 if (!b.contains(key))
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::MissingField, "behavioral." + std::string(key),
                         "CiasCircuitConverter: timeBase " + famKey + " '" + c.name +
                         "' behavioral block is missing required '" + key + "'");
                 return resolved_leaf(b.at(key), std::string(key) + " of " + c.name);
             };
             auto required_str = [&](const char* key) -> std::string {
                 if (!b.contains(key) || !b.at(key).is_string())
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::MissingField, "behavioral." + std::string(key),
                         "CiasCircuitConverter: timeBase " + famKey + " '" + c.name +
                         "' behavioral block is missing required '" + std::string(key) + "'");
                 return b.at(key).get<std::string>();
@@ -1121,28 +1121,28 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 const double amp = required("amplitude");
                 const double off = required("offset");
                 if (f0 <= 0.0)
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.frequency",
                         "CiasCircuitConverter: oscillator '" + c.name + "' has non-positive frequency");
                 if (amp <= 0.0)
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.amplitude",
                         "CiasCircuitConverter: oscillator '" + c.name + "' has non-positive amplitude");
                 if (shape != "sawtooth" && shape != "triangle" && shape != "square" && shape != "sine")
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.shape",
                         "CiasCircuitConverter: oscillator '" + c.name + "' has unknown shape '" +
                         shape + "' (expected sawtooth/triangle/square/sine)");
                 if (shape == "square" && !b.contains("dutyCycle"))
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::MissingField, "behavioral.dutyCycle",
                         "CiasCircuitConverter: oscillator '" + c.name +
                         "' behavioral block is missing required 'dutyCycle' (shape=square)");
                 if (shape != "square" && b.contains("dutyCycle"))
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.dutyCycle",
                         "CiasCircuitConverter: oscillator '" + c.name +
                         "' has dutyCycle but shape is not 'square'");
                 double duty = 0.0;
                 if (shape == "square") {
                     duty = resolved_leaf(b.at("dutyCycle"), "dutyCycle of " + c.name);
                     if (duty <= 0.0 || duty >= 1.0)
-                        throw std::runtime_error(
+                        throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.dutyCycle",
                             "CiasCircuitConverter: oscillator '" + c.name +
                             "' dutyCycle must lie in (0, 1)");
                 }
@@ -1184,7 +1184,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                     // phase enters as the capacitor IC in cycles (phase/(2*pi)).
                     const json& fc = b.at("frequencyControl");
                     if (!fc.contains("gain"))
-                        throw std::runtime_error(
+                        throw CiasConversionError(CiasConversionReason::MissingField, "behavioral.frequencyControl.gain",
                             "CiasCircuitConverter: oscillator '" + c.name +
                             "' frequencyControl is missing required 'gain'");
                     const double gain = resolved_leaf(fc.at("gain"), "frequencyControl.gain of " + c.name);
@@ -1224,7 +1224,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 const double lo   = required("outputLow");
                 const std::string dom = required_str("dominance");
                 if (dom != "set" && dom != "reset")
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.dominance",
                         "CiasCircuitConverter: latch '" + c.name + "' has unknown dominance '" +
                         dom + "' (expected set/reset)");
                 const std::string nd = c.name + "__d";
@@ -1255,10 +1255,10 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                     const double period = required("period");
                     const double duty   = required("dutyCycle");
                     if (period <= 0.0)
-                        throw std::runtime_error(
+                        throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.period",
                             "CiasCircuitConverter: timer '" + c.name + "' has non-positive period");
                     if (duty <= 0.0 || duty >= 1.0)
-                        throw std::runtime_error(
+                        throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.dutyCycle",
                             "CiasCircuitConverter: timer '" + c.name +
                             "' dutyCycle must lie in (0, 1)");
                     const double eps = period * 1e-3;
@@ -1281,14 +1281,14 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                     const double onTime = required("onTime");
                     const std::string polarity = required_str("polarity");
                     if (onTime <= 0.0)
-                        throw std::runtime_error(
+                        throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.onTime",
                             "CiasCircuitConverter: timer '" + c.name + "' has non-positive onTime");
                     if (polarity != "risingEdge" && polarity != "fallingEdge")
-                        throw std::runtime_error(
+                        throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.polarity",
                             "CiasCircuitConverter: timer '" + c.name + "' has unknown polarity '" +
                             polarity + "' (expected risingEdge/fallingEdge)");
                     if (!b.contains("retriggerable") || !b.at("retriggerable").is_boolean())
-                        throw std::runtime_error(
+                        throw CiasConversionError(CiasConversionReason::MissingField, "behavioral.retriggerable",
                             "CiasCircuitConverter: timeBase timer '" + c.name +
                             "' behavioral block is missing required 'retriggerable'");
                     const bool retrig = b.at("retriggerable").get<bool>();
@@ -1330,7 +1330,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                          << node_of(c.name, "outMinus") << " V=(" << num(lo) << ")+((" << num(hi)
                          << ")-(" << num(lo) << "))*V(" << nq << ")\n";
                 } else {
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.mode",
                         "CiasCircuitConverter: timer '" + c.name + "' has unknown mode '" + mode +
                         "' (expected monostable/astable)");
                 }
@@ -1382,6 +1382,78 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                          << (nature == "flux" ? " V=ddt(" : " I=ddt(") << subst << ")\n";
                 }
             }
+            else if (nature == "piecewiseLinearCharge") {
+                // PEAS piecewiseLinearCharge (§18.6 of the topology-search proposal, PEAS 8d11790): a
+                // two-terminal capacitor whose charge Q(v), v = V(1) - V(2), is given by breakpoints and
+                // is linear between them, so the capacitance is constant on each segment. Used for a
+                // MOSFET's Coss lowered from SAS curves.cossVsVds.
+                //   LTspice: C<name> n1 n2 Q=table(x, v1,q1, ...)
+                //   ngspice: a 0 V series sense + B-element I=ddt(pwl(V(n1,n2), v1,q1, ...)), the same
+                //            realization (and sense orientation) as nature 'charge' above.
+                // The atom states that a solver must refuse a solution outside [v_first, v_last]. A
+                // simulator cannot refuse. ngspice pwl() extrapolates its end segments linearly (verified
+                // in ngspice-45.2 src/spicelib/parser/ptfuncs.c PTpwl); what LTspice table() returns
+                // outside its points is NOT verified here (no primary source found; it is commonly said
+                // to hold the end value, which would make C = 0 there). Either way the result is outside
+                // the model, so the emitter states the range in the deck, as a comment on the element,
+                // for the result to be checked against it. Inside the range both interpolate linearly.
+                // The atom's own consumer checks (a schema cannot compare array items) are done here:
+                // voltages strictly ascending, charges non-decreasing (C >= 0); a violation throws.
+                check_pins(c.name, "behavioral piecewiseLinearCharge", {"1", "2"});
+                if (!beh.contains("points"))
+                    throw CiasConversionError(CiasConversionReason::MissingField, "behavioral.points",
+                        "CiasCircuitConverter: piecewiseLinearCharge '" + c.name + "' has no points");
+                const json& pts = beh.at("points");
+                if (!pts.is_array() || pts.size() < 2)
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.points",
+                        "CiasCircuitConverter: piecewiseLinearCharge '" + c.name +
+                        "' points must be an array of at least two breakpoints");
+                std::vector<std::pair<double, double>> vq;
+                for (size_t k = 0; k < pts.size(); ++k) {
+                    const std::string at = "behavioral.points[" + std::to_string(k) + "]";
+                    const json& p = pts[k];
+                    if (!p.is_object() || !p.contains("voltage") || !p.contains("charge")
+                        || !p.at("voltage").is_number() || !p.at("charge").is_number())
+                        throw CiasConversionError(CiasConversionReason::InvalidValue, at,
+                            "CiasCircuitConverter: piecewiseLinearCharge '" + c.name + "' breakpoint " +
+                            std::to_string(k) + " is not a {voltage, charge} pair of numbers");
+                    const double v = p.at("voltage").get<double>(), q = p.at("charge").get<double>();
+                    if (!std::isfinite(v) || !std::isfinite(q))
+                        throw CiasConversionError(CiasConversionReason::InvalidValue, at,
+                            "CiasCircuitConverter: piecewiseLinearCharge '" + c.name + "' breakpoint " +
+                            std::to_string(k) + " is not finite");
+                    if (k > 0 && !(v > vq.back().first))
+                        throw CiasConversionError(CiasConversionReason::BreakpointsNotMonotonic, at + ".voltage",
+                            "CiasCircuitConverter: piecewiseLinearCharge '" + c.name + "' voltages are not "
+                            "strictly ascending at breakpoint " + std::to_string(k) + " (" + num(vq.back().first) +
+                            " then " + num(v) + " V)");
+                    if (k > 0 && q < vq.back().second)
+                        throw CiasConversionError(CiasConversionReason::BreakpointsNotMonotonic, at + ".charge",
+                            "CiasCircuitConverter: piecewiseLinearCharge '" + c.name + "' charge decreases at "
+                            "breakpoint " + std::to_string(k) + " (" + num(vq.back().second) + " then " +
+                            num(q) + " C): a negative capacitance");
+                    vq.emplace_back(v, q);
+                }
+                const std::string n1 = node_of(c.name, "1");
+                const std::string n2 = node_of(c.name, "2");
+                std::string table;
+                for (const auto& [v, q] : vq) table += ", " + num(v) + "," + num(q);
+                body << "* piecewiseLinearCharge " << c.name << ": Q(v) is defined only for V(" << n1 << ","
+                     << n2 << ") in [" << num(vq.front().first) << ", " << num(vq.back().first) << "] V; "
+                     << (dialect == SpiceDialect::Ltspice
+                             ? "outside it LTspice table() returns a value the model does not define"
+                             : "outside it ngspice pwl() extrapolates the end segment")
+                     << ", which is outside the model: check the result stays inside the range\n";
+                if (dialect == SpiceDialect::Ltspice) {
+                    body << "C" << c.name << " " << n1 << " " << n2 << " Q=table(x" << table << ")\n";
+                } else {
+                    const std::string sense = "Vsense_" + c.name;
+                    const std::string n_int = n1 + "__" + c.name;
+                    body << sense << " " << n1 << " " << n_int << " DC 0\n";
+                    body << "B" << c.name << " " << n_int << " " << n2 << " I=ddt(pwl(V(" << n1 << "," << n2
+                         << ")" << table << "))\n";
+                }
+            }
             else if (nature == "source") {
                 // Fixed internal source (macromodel part). A 0 V source is an ideal ammeter:
                 // sibling expressions reference its current as i(<this designator>).
@@ -1398,7 +1470,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                     body << "I" << c.name << " " << node_of(c.name, a0) << " "
                          << node_of(c.name, a1) << " " << num(value) << "\n";
                 else
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.quantity",
                         "CiasCircuitConverter: source '" + c.name + "' has unknown quantity '" +
                         quantity + "' (expected voltage/current)");
             }
@@ -1414,7 +1486,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 const double vOn  = beh.at("vOn").get<double>();
                 const double vOff = beh.at("vOff").get<double>();
                 if (vOn <= vOff)
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.vOn",
                         "CiasCircuitConverter: switch '" + c.name + "' has vOn <= vOff — "
                         "zero/negative hysteresis switches are not supported (LTspice treats "
                         "negative Vh as a smooth transition, changing the semantics)");
@@ -1437,7 +1509,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 const json& out = beh.at("output");
                 const std::string quantity = out.at("quantity").get<std::string>();
                 if (quantity != "current" && quantity != "voltage")
-                    throw std::runtime_error(
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.output.quantity",
                         "CiasCircuitConverter: controlled source '" + c.name +
                         "' has unknown output quantity '" + quantity + "'");
                 const json& across = out.at("across");
@@ -1541,7 +1613,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                         const json& v = p.at(key);
                         if (v.is_number()) return v.get<double>();
                         if (!v.contains("referenceTemperature"))
-                            throw std::runtime_error(
+                            throw CiasConversionError(CiasConversionReason::MissingField, std::string("parameters.") + key + ".referenceTemperature",
                                 "CiasCircuitConverter: chan '" + c.name + "' parameter '" + key +
                                 "' is a temperature curve but has no referenceTemperature to "
                                 "resolve it at");
@@ -1550,7 +1622,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                         const double tFirst = pts.front().at("temperature").get<double>();
                         const double tLast  = pts.back().at("temperature").get<double>();
                         if (Tref < tFirst || Tref > tLast)
-                            throw std::runtime_error(
+                            throw CiasConversionError(CiasConversionReason::InvalidValue, std::string("parameters.") + key + ".referenceTemperature",
                                 "CiasCircuitConverter: chan '" + c.name + "' parameter '" + key +
                                 "' referenceTemperature " + num(Tref) + " lies outside the curve "
                                 "range [" + num(tFirst) + ", " + num(tLast) + "]");
@@ -1735,10 +1807,11 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 body << "\n";
             }
             else {
-                throw std::runtime_error(
+                throw CiasConversionError(CiasConversionReason::UnknownNature, "behavioral.nature",
                     "CiasCircuitConverter: behavioral component '" + c.name +
                     "' has unknown nature '" + nature +
-                    "' — expected flux/charge/chan/controlled/source/switch/frequencyResponse/coupledInductors");
+                    "' — expected flux/charge/piecewiseLinearCharge/chan/controlled/source/switch/frequencyResponse/"
+                    "coupledInductors");
             }
         }
         else if (d.contains("transmissionLine")) {
@@ -1761,7 +1834,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
             body << ")\n";
         }
         else {
-            throw std::runtime_error(
+            throw CiasConversionError(CiasConversionReason::UnknownDiscriminator, "data",
                 "CiasCircuitConverter: component '" + c.name +
                 "' has an unknown PEAS discriminator — expected resistor/capacitor/magnetic/"
                 "semiconductor/analog/timeBase/behavioral/transmissionLine");
@@ -1777,7 +1850,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
 std::string CiasCircuitConverter::to_cards(const CiasCircuit& circuit) const {
     if (target_ == CircuitSimulator::Ngspice || target_ == CircuitSimulator::Ltspice)
         return emit_peas_cards(circuit, spice_dialect());
-    throw std::runtime_error(
+    throw CiasConversionError(CiasConversionReason::UnsupportedSimulator, "target",
         "CiasCircuitConverter::to_cards not available for " + simulator_name(target_) +
         " (PEAS-atom card emission only supports Ngspice and Ltspice)");
 }
@@ -1793,7 +1866,7 @@ std::string CiasCircuitConverter::to_subckt(const CiasCircuit& circuit) const {
         return out.str();
     }
 
-    throw std::runtime_error(
+    throw CiasConversionError(CiasConversionReason::UnsupportedSimulator, "target",
         "CiasCircuitConverter: simulator '" + simulator_name(target_) +
         "' is not yet implemented");
 }

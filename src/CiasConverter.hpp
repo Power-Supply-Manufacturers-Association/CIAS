@@ -9,6 +9,7 @@
 // were schema-illegal and have been removed — LTspice library extraction lives in the
 // Heimdall pipeline as an internal format, see the ABT brief there).
 
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <nlohmann/json.hpp>
@@ -16,6 +17,36 @@
 using json = nlohmann::json;
 
 namespace CIAS {
+
+// Typed conversion error: callers decide on `reason` (and read `field`, the document path that is
+// missing or invalid), never on the message text, which is for people. Every refusal of the CIAS
+// reader and emitter carries one of these reasons. (The coupledInductors matrix checks still throw
+// std::invalid_argument, the type their tests assert.)
+enum class CiasConversionReason {
+    MissingField,             // a value the realization needs is not stated
+    InvalidValue,             // a stated value is malformed or out of its legal range
+    UnknownPin,               // a connection names a pin the component does not have
+    UnknownDiscriminator,     // the component carries no PEAS discriminator this emitter lowers
+    UnknownNature,            // a behavioral nature this emitter does not know
+    UnsupportedDevice,        // a device, block or configuration with no realization here
+    UnresolvedReference,      // a URI-form component not yet resolved to an inline PEAS document
+    NetAtTwoPorts,            // one net exposed at two brick ports
+    UnsupportedSimulator,     // a target simulator with no emitter (NL5, Simba, Plecs)
+    BreakpointsNotMonotonic   // a breakpoint table whose abscissa is not strictly ascending or whose
+                              // ordinate breaks its stated monotonicity (piecewiseLinearCharge)
+};
+
+class CiasConversionError : public std::runtime_error {
+public:
+    CiasConversionError(CiasConversionReason reason, std::string field, const std::string& message)
+        : std::runtime_error(message), reason_(reason), field_(std::move(field)) {}
+    CiasConversionReason reason() const noexcept { return reason_; }
+    const std::string& field() const noexcept { return field_; }
+
+private:
+    CiasConversionReason reason_;
+    std::string field_;
+};
 
 struct Port {
     std::string name;

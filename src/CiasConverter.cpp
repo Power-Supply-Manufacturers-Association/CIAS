@@ -35,7 +35,8 @@ CiasCircuit CiasCircuit::from_json(const json& j) {
             } else if (ep.contains("port")) {
                 e.port = ep.at("port").get<std::string>();
             } else {
-                throw std::runtime_error("Invalid endpoint in connection: " + c.name);
+                throw CiasConversionError(CiasConversionReason::InvalidValue, "connections." + c.name,
+                                          "Invalid endpoint in connection: " + c.name);
             }
             c.endpoints.push_back(e);
         }

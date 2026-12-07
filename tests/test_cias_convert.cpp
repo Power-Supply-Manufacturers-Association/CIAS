@@ -16,6 +16,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -1333,4 +1334,124 @@ TEST_CASE("model-less BJT without polarity or h_FE throws; a seed needs both req
     CHECK_THROWS_WITH(emit(one_bjt_circuit(seedNoPol)), ContainsSubstring("polarity"));
     json seedNoGain = seed; seedNoGain["inputs"]["designRequirements"].erase("minimumDcCurrentGain");
     CHECK_THROWS_WITH(emit(one_bjt_circuit(seedNoGain)), ContainsSubstring("minimumDcCurrentGain"));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// WP0 A (ABT #3021): the PEAS piecewiseLinearCharge nature, and typed refusals. Every assertion
+// below is on the reason enum (and the field it names), never on message text.
+// ─────────────────────────────────────────────────────────────────────────────
+
+namespace {
+
+json pwl_charge_circuit(json points) {
+    json beh = {{"behavioral", {{"nature", "piecewiseLinearCharge"}, {"points", points}}},
+                {"inputs", {{"designRequirements", json::object()}}}};
+    return {{"name", "coss"},
+            {"ports", json::array({{{"name", "d"}}, {{"name", "s"}}})},
+            {"components", json::array({{{"name", "Coss"}, {"data", beh}}})},
+            {"connections", json::array({pin_port_net("nd", "Coss", "1", "d"),
+                                         pin_port_net("ns", "Coss", "2", "s")})}};
+}
+
+// Breakpoints of a 3-segment Q(v): C = 1 nF on [-1, 0], 1 nF on [0, 10] and 0.1 nF on [10, 400] V.
+json pwl_points() {
+    return json::array({{{"voltage", -1.0}, {"charge", -1e-9}},
+                        {{"voltage", 0.0}, {"charge", 0.0}},
+                        {{"voltage", 10.0}, {"charge", 1e-8}},
+                        {{"voltage", 400.0}, {"charge", 4.9e-8}}});
+}
+
+// Non-aborting: a call that does not throw a CiasConversionError leaves an empty optional, which fails its
+// own CHECK, and the test case goes on, so every refusal is checked on its own.
+template <class F>
+std::optional<CIAS::CiasConversionError> catch_error(F&& f) {
+    try {
+        f();
+    } catch (const CIAS::CiasConversionError& e) {
+        return e;
+    } catch (const std::exception&) {
+        return std::nullopt;   // an untyped refusal fails the CHECK on the reason, not the whole test case
+    }
+    return std::nullopt;
+}
+std::optional<CIAS::CiasConversionReason> reason_of(const std::optional<CIAS::CiasConversionError>& e) {
+    if (!e) return std::nullopt;
+    return e->reason();
+}
+std::optional<std::string> field_of(const std::optional<CIAS::CiasConversionError>& e) {
+    if (!e) return std::nullopt;
+    return e->field();
+}
+
+} // namespace
+
+TEST_CASE("piecewiseLinearCharge: ngspice B ddt(pwl) with a port-first sense, LTspice Q=table(x)", "[cias][pwlcharge]") {
+    const json c = pwl_charge_circuit(pwl_points());
+    const std::string ng = emit(c);
+    CHECK_THAT(ng, ContainsSubstring("Vsense_Coss d d__Coss DC 0"));
+    CHECK_THAT(ng, ContainsSubstring("BCoss d__Coss s I=ddt(pwl(V(d,s), -1,-1e-09, 0,0, 10,1e-08, 400,4.9e-08))"));
+    // The range the atom is defined on is stated in the deck (a simulator cannot refuse outside it).
+    CHECK_THAT(ng, ContainsSubstring("in [-1, 400] V"));
+    const std::string lt = emit(c, CIAS::CircuitSimulator::Ltspice);
+    CHECK_THAT(lt, ContainsSubstring("CCoss d s Q=table(x, -1,-1e-09, 0,0, 10,1e-08, 400,4.9e-08)"));
+    CHECK_THAT(lt, ContainsSubstring("in [-1, 400] V"));
+}
+
+TEST_CASE("piecewiseLinearCharge: voltages must ascend strictly, charges must not decrease", "[cias][pwlcharge]") {
+    json flat = pwl_points();
+    flat[2]["voltage"] = 0.0;   // repeats the previous voltage
+    auto e1 = catch_error([&] { emit(pwl_charge_circuit(flat)); });
+    CHECK(reason_of(e1) == CIAS::CiasConversionReason::BreakpointsNotMonotonic);
+    CHECK(field_of(e1) == "behavioral.points[2].voltage");
+
+    json negC = pwl_points();
+    negC[3]["charge"] = 0.5e-8;  // below the 1e-8 C of the point before: a negative capacitance
+    auto e2 = catch_error([&] { emit(pwl_charge_circuit(negC)); });
+    CHECK(reason_of(e2) == CIAS::CiasConversionReason::BreakpointsNotMonotonic);
+    CHECK(field_of(e2) == "behavioral.points[3].charge");
+
+    auto e3 = catch_error([&] { emit(pwl_charge_circuit(json::array({{{"voltage", 0.0}, {"charge", 0.0}}}))); });
+    CHECK(reason_of(e3) == CIAS::CiasConversionReason::InvalidValue);
+    CHECK(field_of(e3) == "behavioral.points");
+
+    json noPts = pwl_charge_circuit(pwl_points());
+    noPts["components"][0]["data"]["behavioral"].erase("points");
+    auto e4 = catch_error([&] { emit(noPts); });
+    CHECK(reason_of(e4) == CIAS::CiasConversionReason::MissingField);
+}
+
+TEST_CASE("emitter refusals carry a reason enum", "[cias][typed]") {
+    json beh = pwl_charge_circuit(pwl_points());
+    beh["components"][0]["data"]["behavioral"]["nature"] = "piecewiseLinearFlux";   // no such nature
+    CHECK(reason_of(catch_error([&] { emit(beh); })) == CIAS::CiasConversionReason::UnknownNature);
+
+    json pin = rc_circuit();
+    pin["connections"][0]["endpoints"][0]["pin"] = "gat";
+    auto ep = catch_error([&] { emit(pin); });
+    CHECK(reason_of(ep) == CIAS::CiasConversionReason::UnknownPin);
+    CHECK(field_of(ep) == "gat");
+
+    json twoPorts = rc_circuit();
+    twoPorts["connections"][0]["endpoints"].push_back({{"port", "gnd"}});
+    CHECK(reason_of(catch_error([&] { emit(twoPorts); })) == CIAS::CiasConversionReason::NetAtTwoPorts);
+
+    json uri = rc_circuit();
+    uri["components"][0]["data"] = "tas://resistors/R123";
+    CHECK(reason_of(catch_error([&] { emit(uri); })) == CIAS::CiasConversionReason::UnresolvedReference);
+
+    json noDisc = rc_circuit();
+    noDisc["components"][0]["data"] = {{"inputs", {{"designRequirements", json::object()}}}};
+    CHECK(reason_of(catch_error([&] { emit(noDisc); })) == CIAS::CiasConversionReason::UnknownDiscriminator);
+
+    json noR = rc_circuit();
+    noR["components"][0]["data"] = {{"resistor", json::object()}};
+    auto er = catch_error([&] { emit(noR); });
+    CHECK(reason_of(er) == CIAS::CiasConversionReason::MissingField);
+    CHECK(field_of(er) == "resistance");
+
+    CHECK(reason_of(catch_error([&] { emit(rc_circuit(), CIAS::CircuitSimulator::Plecs); })) == CIAS::CiasConversionReason::UnsupportedSimulator);
+
+    json badEp = rc_circuit();
+    badEp["connections"][0]["endpoints"][0] = {{"component", "R1"}};   // neither a pin nor a port endpoint
+    CHECK(reason_of(catch_error([&] { emit(badEp); })) == CIAS::CiasConversionReason::InvalidValue);
 }
