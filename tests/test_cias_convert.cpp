@@ -757,28 +757,21 @@ TEST_CASE("structural validator flags double-port nets", "[cias]") {
 // they cannot come back.
 // ---------------------------------------------------------------------------
 
-// Locate PEAS/schemas/peas.json relative to this repo. Returns an empty path if the
-// sibling checkout is absent, so the test SKIPS loudly rather than silently passing.
+// PEAS/schemas/peas.json, the file the generated discriminator list was read from: CMakeLists.txt
+// passes its absolute path, so the tests that read it cannot skip from a build directory.
 static std::filesystem::path peas_schema_path() {
-    for (const char* rel : {"../PEAS/schemas/peas.json", "../../PEAS/schemas/peas.json",
-                            "PEAS/schemas/peas.json"}) {
-        std::filesystem::path p(rel);
-        if (std::filesystem::exists(p)) return p;
-    }
-    return {};
+    return std::filesystem::path(CIAS_PEAS_JSON);
 }
 
 TEST_CASE("validate_cias_structure knows every PEAS discriminator", "[cias][drift]") {
-    // The KNOWN list in validate_cias_structure must mirror peas.json's top-level oneOf.
+    // validate_cias_structure's discriminator list (generated from peas.json at configure time)
+    // must accept every peas.json top-level oneOf discriminator.
     // It did not: 'thermistor' was absent, so a valid inline PEAS thermistor came back as
     // "0 discriminators (expected exactly 1)". That list decides whether a component is
     // well-formed, and TAS's changed_records_gate now runs it over every brick in the
     // catalogue, so a gap in it is a gate reporting a defect that does not exist.
     const std::filesystem::path ps = peas_schema_path();
-    if (ps.empty()) {
-        WARN("PEAS/schemas/peas.json not found next to this checkout — drift test skipped");
-        return;
-    }
+    REQUIRE(std::filesystem::exists(ps));
     std::ifstream in(ps);
     REQUIRE(in);
     json peas = json::parse(in);
@@ -811,10 +804,7 @@ TEST_CASE("the component data oneOf stays disjoint", "[cias][drift]") {
     // URI-form component in the catalogue starts failing oneOf — silently, at load time,
     // far from the change that caused it. Pin the assumption here.
     const std::filesystem::path ps = peas_schema_path();
-    if (ps.empty()) {
-        WARN("PEAS/schemas/peas.json not found next to this checkout — disjointness test skipped");
-        return;
-    }
+    REQUIRE(std::filesystem::exists(ps));
     std::ifstream in(ps);
     REQUIRE(in);
     json peas = json::parse(in);

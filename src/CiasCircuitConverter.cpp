@@ -1,5 +1,6 @@
 #include "CiasCircuitConverter.hpp"
 #include "DimensionJson.hpp"   // PEAS::resolve_dimensional_values (json overload)
+#include "PeasDiscriminators.hpp"   // generated from PEAS/schemas/peas.json (CMakeLists.txt)
 #include <sstream>
 #include <map>
 #include <set>
@@ -1890,19 +1891,14 @@ std::vector<std::string> validate_cias_structure(const CiasCircuit& circuit) {
             problems.push_back("duplicate port name '" + p.name + "'");
     }
 
-    // MUST mirror peas.json's top-level oneOf discriminators, ALL of them — this list
-    // decides whether a component is structurally well-formed, not whether the emitter
-    // can lower it. Those are different questions: varistor/controller/connector/
-    // transmissionLine are legal PEAS and legal here, and throw later at emission
-    // (ABT #510). 'thermistor' was missing until ABT #540, so a perfectly valid inline
-    // PEAS thermistor was reported as "0 discriminators (expected exactly 1)" — and the
-    // list became load-bearing for DATA validation the moment TAS's changed_records_gate
-    // started calling validate_cias_structure on every brick. tests/test_cias_convert.cpp
-    // cross-checks this against peas.json so it cannot drift again.
-    static const std::vector<std::string> KNOWN = {
-        "resistor", "capacitor", "magnetic", "semiconductor", "varistor",
-        "controller", "connector", "analog", "timeBase", "thermistor",
-        "behavioral", "transmissionLine"};
+    // The discriminators are peas.json's top-level oneOf, generated at configure time into
+    // PeasDiscriminators.hpp, so this list cannot drift from PEAS again (it did: 'thermistor'
+    // until ABT #540, then potentiometer/connectorAccessory/relay/switch/protection/
+    // thermalManagement/filter/rf, ABT #2576). It decides whether a component is structurally
+    // well-formed, not whether the emitter can lower it: varistor/controller/connector/
+    // transmissionLine and others are legal PEAS and legal here, and throw later at emission
+    // (ABT #510). TAS's changed_records_gate runs this over every brick, so a gap here is a gate
+    // reporting a defect that does not exist. tests/test_cias_convert.cpp cross-checks it.
     for (const auto& c : circuit.components) {
         if (c.name.empty()) problems.push_back("a component has an empty name");
         else if (!compNames.insert(c.name).second)
@@ -1913,7 +1909,7 @@ std::vector<std::string> validate_cias_structure(const CiasCircuit& circuit) {
             continue;
         }
         int disc = 0;
-        for (const auto& k : KNOWN) if (c.data.contains(k)) ++disc;
+        for (const char* k : PEAS_DISCRIMINATORS) if (c.data.contains(k)) ++disc;
         if (disc != 1)
             problems.push_back("component '" + c.name + "' has " + std::to_string(disc) +
                                " discriminators (expected exactly 1)");
