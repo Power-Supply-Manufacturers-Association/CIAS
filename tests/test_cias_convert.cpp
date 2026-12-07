@@ -1410,6 +1410,97 @@ TEST_CASE("piecewiseLinearCharge: voltages must ascend strictly, charges must no
     CHECK(reason_of(e4) == CIAS::CiasConversionReason::MissingField);
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// S10: the PEAS piecewiseLinearDiode nature (Vf, Rd). One exact B-source text for both dialects;
+// every refusal asserted on its reason enum and field.
+// ─────────────────────────────────────────────────────────────────────────────
+
+namespace {
+
+json pwl_diode_behavioral(json offState) {
+    return {{"nature", "piecewiseLinearDiode"}, {"thresholdVoltage", 0.72}, {"slopeResistance", 0.012},
+            {"offState", offState}};
+}
+
+json pwl_diode_circuit(json behavioral) {
+    json data = {{"behavioral", behavioral}, {"inputs", {{"designRequirements", json::object()}}}};
+    return {{"name", "bodydiode"},
+            {"ports", json::array({{{"name", "sw"}}, {{"name", "vin"}}})},
+            {"components", json::array({{{"name", "Dbody"}, {"data", data}}})},
+            {"connections", json::array({pin_port_net("sw", "Dbody", "anode", "sw"),
+                                         pin_port_net("vin", "Dbody", "cathode", "vin")})}};
+}
+
+} // namespace
+
+TEST_CASE("piecewiseLinearDiode: one exact B-source for ngspice and LTspice", "[cias][pwldiode]") {
+    const json open = pwl_diode_circuit(pwl_diode_behavioral({{"kind", "open"}}));
+    for (auto sim : {CIAS::CircuitSimulator::Ngspice, CIAS::CircuitSimulator::Ltspice}) {
+        const std::string net = emit(open, sim);
+        CHECK_THAT(net, ContainsSubstring("\nBDbody sw vin I=max(V(sw,vin)-0.72,0)/0.012\n"));
+        CHECK_THAT(net, ContainsSubstring("* piecewiseLinearDiode Dbody: i = max(V(sw,vin)-0.72,0)/0.012; "
+                                          "off state open; exact (no smoothing), no breakdown, no junction "
+                                          "capacitance, no reverse recovery\n"));
+        CHECK_THAT(net, !ContainsSubstring("*V(sw,vin)+"));   // 'open' adds no conductance
+    }
+
+    const json par = pwl_diode_circuit(pwl_diode_behavioral({{"kind", "parallelConductance"}, {"conductance", 1e-9}}));
+    for (auto sim : {CIAS::CircuitSimulator::Ngspice, CIAS::CircuitSimulator::Ltspice}) {
+        const std::string net = emit(par, sim);
+        CHECK_THAT(net, ContainsSubstring("\nBDbody sw vin I=1e-09*V(sw,vin)+max(V(sw,vin)-0.72,0)/0.012\n"));
+        CHECK_THAT(net, ContainsSubstring("* piecewiseLinearDiode Dbody: i = max(V(sw,vin)-0.72,0)/0.012 + "
+                                          "1e-09*V(sw,vin); off state parallelConductance G=1e-09 S; exact "
+                                          "(no smoothing), no breakdown, no junction capacitance, no reverse "
+                                          "recovery\n"));
+    }
+
+    // Vf = 0 is legal (schema minimum 0).
+    json zero = pwl_diode_behavioral({{"kind", "open"}});
+    zero["thresholdVoltage"] = 0.0;
+    CHECK_THAT(emit(pwl_diode_circuit(zero)), ContainsSubstring("\nBDbody sw vin I=max(V(sw,vin)-0,0)/0.012\n"));
+}
+
+TEST_CASE("piecewiseLinearDiode: invalid atoms are refused with a reason enum", "[cias][pwldiode]") {
+    using R = CIAS::CiasConversionReason;
+    struct Case { const char* what; json beh; R reason; const char* field; };
+    auto with = [](const char* key, json value) {
+        json b = pwl_diode_behavioral({{"kind", "open"}});
+        if (value.is_null()) b.erase(key); else b[key] = value;
+        return b;
+    };
+    const std::vector<Case> cases = {
+        {"no thresholdVoltage", with("thresholdVoltage", nullptr), R::MissingField, "behavioral.thresholdVoltage"},
+        {"no slopeResistance", with("slopeResistance", nullptr), R::MissingField, "behavioral.slopeResistance"},
+        {"no offState", with("offState", nullptr), R::MissingField, "behavioral.offState"},
+        {"Vf negative", with("thresholdVoltage", -0.1), R::InvalidValue, "behavioral.thresholdVoltage"},
+        {"Vf a string", with("thresholdVoltage", "0.72"), R::InvalidValue, "behavioral.thresholdVoltage"},
+        {"Rd zero", with("slopeResistance", 0.0), R::InvalidValue, "behavioral.slopeResistance"},
+        {"Rd negative", with("slopeResistance", -0.012), R::InvalidValue, "behavioral.slopeResistance"},
+        {"offState a string", with("offState", "open"), R::InvalidValue, "behavioral.offState.kind"},
+        {"offState without kind", with("offState", {{"conductance", 1e-9}}), R::InvalidValue, "behavioral.offState.kind"},
+        {"unknown offState kind", with("offState", {{"kind", "resistive"}}), R::UnknownDiscriminator, "behavioral.offState.kind"},
+        {"parallelConductance without conductance", with("offState", {{"kind", "parallelConductance"}}),
+         R::MissingField, "behavioral.offState.conductance"},
+        {"parallelConductance zero", with("offState", {{"kind", "parallelConductance"}, {"conductance", 0.0}}),
+         R::InvalidValue, "behavioral.offState.conductance"},
+        {"parallelConductance negative", with("offState", {{"kind", "parallelConductance"}, {"conductance", -1e-9}}),
+         R::InvalidValue, "behavioral.offState.conductance"},
+    };
+    for (const auto& k : cases) {
+        INFO(k.what);
+        auto e = catch_error([&] { emit(pwl_diode_circuit(k.beh)); });
+        CHECK(reason_of(e) == k.reason);
+        CHECK(field_of(e) == std::string(k.field));
+    }
+
+    // Pins are the semiconductor diode's own: 'anode'/'cathode', not '1'/'2'.
+    json wrongPin = pwl_diode_circuit(pwl_diode_behavioral({{"kind", "open"}}));
+    wrongPin["connections"][0]["endpoints"][0]["pin"] = "1";
+    auto ep = catch_error([&] { emit(wrongPin); });
+    CHECK(reason_of(ep) == R::UnknownPin);
+    CHECK(field_of(ep) == "1");
+}
+
 TEST_CASE("emitter refusals carry a reason enum", "[cias][typed]") {
     json beh = pwl_charge_circuit(pwl_points());
     beh["components"][0]["data"]["behavioral"]["nature"] = "piecewiseLinearFlux";   // no such nature

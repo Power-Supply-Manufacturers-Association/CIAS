@@ -1455,6 +1455,81 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                          << ")" << table << "))\n";
                 }
             }
+            else if (nature == "piecewiseLinearDiode") {
+                // PEAS piecewiseLinearDiode (S10, §18.12 of the topology-search proposal): the (Vf, Rd)
+                // diode. v = V(anode) - V(cathode), i(v) = G*v + max(v - Vf, 0)/Rd, G = 0 for offState
+                // 'open', G = offState.conductance for 'parallelConductance'. One text for both dialects:
+                //   B<name> <anode> <cathode> I=[G*V(a,k)+]max(V(a,k)-Vf,0)/Rd
+                // A B-source I= drives current from its first node through itself to its second, so the
+                // current enters the anode (the atom's convention) and no sense source is needed. ngspice
+                // differentiates max() through its ternary rewrite; LTspice has max() natively. The
+                // characteristic is exact (no smoothing). 'open' is written exactly: no conductance is
+                // added here; a deck that needs a DC path gets it from the producer stating
+                // 'parallelConductance'.
+                // Consumer checks (finite numbers, the schema's ranges, a known offState kind) throw typed.
+                check_pins(c.name, "behavioral piecewiseLinearDiode", {"anode", "cathode"});
+                auto number_field = [&](const char* key) -> double {
+                    const std::string field = std::string("behavioral.") + key;
+                    if (!beh.contains(key))
+                        throw CiasConversionError(CiasConversionReason::MissingField, field,
+                            "CiasCircuitConverter: piecewiseLinearDiode '" + c.name + "' has no " + key);
+                    const json& x = beh.at(key);
+                    if (!x.is_number() || !std::isfinite(x.get<double>()))
+                        throw CiasConversionError(CiasConversionReason::InvalidValue, field,
+                            "CiasCircuitConverter: piecewiseLinearDiode '" + c.name + "' " + key +
+                            " is not a finite number");
+                    return x.get<double>();
+                };
+                const double vf = number_field("thresholdVoltage");
+                if (vf < 0)
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.thresholdVoltage",
+                        "CiasCircuitConverter: piecewiseLinearDiode '" + c.name +
+                        "' thresholdVoltage must be >= 0 V, got " + num(vf));
+                const double rd = number_field("slopeResistance");
+                if (!(rd > 0))
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.slopeResistance",
+                        "CiasCircuitConverter: piecewiseLinearDiode '" + c.name +
+                        "' slopeResistance must be > 0 Ohm, got " + num(rd));
+                if (!beh.contains("offState"))
+                    throw CiasConversionError(CiasConversionReason::MissingField, "behavioral.offState",
+                        "CiasCircuitConverter: piecewiseLinearDiode '" + c.name +
+                        "' has no offState (open or parallelConductance; there is no default)");
+                const json& off = beh.at("offState");
+                if (!off.is_object() || !off.contains("kind") || !off.at("kind").is_string())
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.offState.kind",
+                        "CiasCircuitConverter: piecewiseLinearDiode '" + c.name +
+                        "' offState must be an object with a string 'kind'");
+                const std::string kind = off.at("kind").get<std::string>();
+                std::optional<double> g;   // engaged only for 'parallelConductance'
+                if (kind == "parallelConductance") {
+                    if (!off.contains("conductance"))
+                        throw CiasConversionError(CiasConversionReason::MissingField,
+                            "behavioral.offState.conductance",
+                            "CiasCircuitConverter: piecewiseLinearDiode '" + c.name +
+                            "' offState parallelConductance has no conductance");
+                    const json& gx = off.at("conductance");
+                    if (!gx.is_number() || !std::isfinite(gx.get<double>()) || !(gx.get<double>() > 0))
+                        throw CiasConversionError(CiasConversionReason::InvalidValue,
+                            "behavioral.offState.conductance",
+                            "CiasCircuitConverter: piecewiseLinearDiode '" + c.name +
+                            "' offState conductance must be a finite number > 0 S");
+                    g = gx.get<double>();
+                } else if (kind != "open") {
+                    throw CiasConversionError(CiasConversionReason::UnknownDiscriminator, "behavioral.offState.kind",
+                        "CiasCircuitConverter: piecewiseLinearDiode '" + c.name + "' has unknown offState kind '" +
+                        kind + "' (expected open/parallelConductance)");
+                }
+                const std::string na = node_of(c.name, "anode");
+                const std::string nk = node_of(c.name, "cathode");
+                const std::string vak = "V(" + na + "," + nk + ")";
+                const std::string cond = "max(" + vak + "-" + num(vf) + ",0)/" + num(rd);
+                body << "* piecewiseLinearDiode " << c.name << ": i = " << cond
+                     << (g ? " + " + num(*g) + "*" + vak : std::string())
+                     << "; off state " << (g ? "parallelConductance G=" + num(*g) + " S" : std::string("open"))
+                     << "; exact (no smoothing), no breakdown, no junction capacitance, no reverse recovery\n";
+                body << "B" << c.name << " " << na << " " << nk << " I="
+                     << (g ? num(*g) + "*" + vak + "+" : std::string()) << cond << "\n";
+            }
             else if (nature == "source") {
                 // Fixed internal source (macromodel part). A 0 V source is an ideal ammeter:
                 // sibling expressions reference its current as i(<this designator>).
@@ -1811,7 +1886,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 throw CiasConversionError(CiasConversionReason::UnknownNature, "behavioral.nature",
                     "CiasCircuitConverter: behavioral component '" + c.name +
                     "' has unknown nature '" + nature +
-                    "' — expected flux/charge/piecewiseLinearCharge/chan/controlled/source/switch/frequencyResponse/"
+                    "' — expected flux/charge/piecewiseLinearCharge/piecewiseLinearDiode/chan/controlled/source/switch/frequencyResponse/"
                     "coupledInductors");
             }
         }
