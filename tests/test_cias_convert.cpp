@@ -1375,11 +1375,14 @@ std::optional<std::string> field_of(const std::optional<CIAS::CiasConversionErro
 
 } // namespace
 
-TEST_CASE("piecewiseLinearCharge: ngspice charge on an implicit aux capacitor with a port-first sense, LTspice Q=table(x)",
+TEST_CASE("piecewiseLinearCharge: ngspice charge on an implicit aux capacitor driven straight onto the port, LTspice Q=table(x)",
           "[cias][pwlcharge]") {
     const json c = pwl_charge_circuit(pwl_points());
     const std::string ng = emit(c);
-    CHECK_THAT(ng, ContainsSubstring("Vsense_Coss d d__Coss DC 0"));
+    // No series sense source on the port: I(Vqsense_Coss) is already the terminal current (F has gain 1), and the
+    // extra node a 'Vsense_Coss d d__Coss DC 0' added made the cuk/llc decks abort (decision 2026-12-08).
+    CHECK(ng.find("Vsense_Coss") == std::string::npos);
+    CHECK(ng.find("d__Coss") == std::string::npos);
     // ABT #3481: the measured table, unchanged, drives V(q__Coss) = S*(Q(v) - q0) with S = v_span/q_span =
     // 401/(4.9e-8 - (-1e-9)) = 8.02e9 V/C and q0 = Q(0) = 0; the charge sits on a real capacitor Cq = 1/S (an
     // implicit state) whose low node is held at 0 V by the sense, and F drives its current dQ/dt from terminal 1
@@ -1389,7 +1392,7 @@ TEST_CASE("piecewiseLinearCharge: ngspice charge on an implicit aux capacitor wi
         "BCoss q__Coss 0 V=8020000000*(pwl(V(d,s), -1,-1e-09, 0,0, 10,1e-08, 400,4.9e-08)-(0))\n"
         "Cq_Coss q__Coss qc__Coss 1.246882793e-10\n"
         "Vqsense_Coss qc__Coss 0 DC 0\n"
-        "FCoss d__Coss s Vqsense_Coss 1\n"));
+        "FCoss d s Vqsense_Coss 1\n"));
     CHECK(ng.find("ddt(") == std::string::npos);
     // The range the atom is defined on is stated in the deck (a simulator cannot refuse outside it).
     CHECK_THAT(ng, ContainsSubstring("in [-1, 400] V"));

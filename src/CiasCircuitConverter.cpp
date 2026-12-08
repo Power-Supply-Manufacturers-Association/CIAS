@@ -1390,11 +1390,16 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 // MOSFET's Coss lowered from SAS curves.cossVsVds.
                 //   LTspice: C<name> n1 n2 Q=table(x, v1,q1, ...)
                 //   ngspice: the charge is held by a real capacitor, so the integration is implicit:
-                //     Vsense_<name>  n1 n1__<name> DC 0                        terminal current sense (as before)
                 //     B<name>        q__<name> 0 V=S*(pwl(V(n1,n2), v1,q1, ...)-q0)   aux voltage S*(Q(v)-q0)
                 //     Cq_<name>      q__<name> qc__<name> 1/S                   its current is dQ/dt
                 //     Vqsense_<name> qc__<name> 0 DC 0                          senses that current
-                //     F<name>        n1__<name> n2 Vqsense_<name> 1             and drives it n1 -> n2
+                //     F<name>        n1 n2 Vqsense_<name> 1                     and drives it n1 -> n2
+                //   The terminal current is I(Vqsense_<name>) (F has gain 1), so no series sense source
+                //   is emitted on n1. Until 2026-12-08 a 'Vsense_<name> n1 n1__<name> DC 0' sat in series
+                //   (kept from the ddt() emission); it measured nothing new, and the extra node it adds
+                //   made decks abort: the Kirchhoff llc real deck aborts with it and completes without it,
+                //   and the old synthetic cuk deck (plain 1 nF Coss) aborts once only that 0 V source is
+                //   put in series with its Coss.
                 //   The table is the producer's breakpoints, unchanged: Q(v) is the measured curve exactly
                 //   (linear between breakpoints, as the atom states); nothing is smoothed, thinned or
                 //   linearised. Cq's current is (1/S)*d(S*(Q-q0))/dt = dQ/dt, integrated by the transient
@@ -1501,19 +1506,16 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                             }
                         }
                     }
-                    const std::string sense = "Vsense_" + c.name;
                     const std::string qsense = "Vqsense_" + c.name;
-                    const std::string n_int = n1 + "__" + c.name;
                     const std::string n_q = "q__" + c.name;
                     const std::string n_qc = "qc__" + c.name;
                     body << "* " << c.name << ": charge held by Cq_" << c.name << ": V(" << n_q << ") = S*(Q(v)-q0), S = "
                          << num(scale) << " V/C, q0 = " << num(q0) << " C; F" << c.name << " carries dQ/dt\n";
-                    body << sense << " " << n1 << " " << n_int << " DC 0\n";
                     body << "B" << c.name << " " << n_q << " 0 V=" << num(scale) << "*(pwl(V(" << n1 << "," << n2
                          << ")" << table << ")-(" << num(q0) << "))\n";
                     body << "Cq_" << c.name << " " << n_q << " " << n_qc << " " << num(1.0 / scale) << "\n";
                     body << qsense << " " << n_qc << " 0 DC 0\n";
-                    body << "F" << c.name << " " << n_int << " " << n2 << " " << qsense << " 1\n";
+                    body << "F" << c.name << " " << n1 << " " << n2 << " " << qsense << " 1\n";
                 }
             }
             else if (nature == "piecewiseLinearDiode") {
