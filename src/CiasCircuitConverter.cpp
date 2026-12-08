@@ -1389,8 +1389,44 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 // is linear between them, so the capacitance is constant on each segment. Used for a
                 // MOSFET's Coss lowered from SAS curves.cossVsVds.
                 //   LTspice: C<name> n1 n2 Q=table(x, v1,q1, ...)
-                //   ngspice: a 0 V series sense + B-element I=ddt(pwl(V(n1,n2), v1,q1, ...)), the same
-                //            realization (and sense orientation) as nature 'charge' above.
+                //   ngspice: the charge is held by a real capacitor, so the integration is implicit:
+                //     Vsense_<name>  n1 n1__<name> DC 0                        terminal current sense (as before)
+                //     B<name>        q__<name> 0 V=S*(pwl(V(n1,n2), v1,q1, ...)-q0)   aux voltage S*(Q(v)-q0)
+                //     Cq_<name>      q__<name> qc__<name> 1/S                   its current is dQ/dt
+                //     Vqsense_<name> qc__<name> 0 DC 0                          senses that current
+                //     F<name>        n1__<name> n2 Vqsense_<name> 1             and drives it n1 -> n2
+                //   The table is the producer's breakpoints, unchanged: Q(v) is the measured curve exactly
+                //   (linear between breakpoints, as the atom states); nothing is smoothed, thinned or
+                //   linearised. Cq's current is (1/S)*d(S*(Q-q0))/dt = dQ/dt, integrated by the transient
+                //   method like any capacitor's, so the element conserves charge, and the Jacobian carries
+                //   C(v) = dQ/dv through the pwl derivative.
+                //   Why not B I=ddt(pwl(...)) (the emission until ABT #3481): ngspice's ddt() is not
+                //   integrated by the transient method. PTddt (ngspice src/spicelib/parser/ptfuncs.c)
+                //   returns a finite difference of its argument over PREVIOUS accepted time points, and
+                //   its derivative in the parse tree is the constant 0 (inpptree.c, case PTF_DDT). The
+                //   capacitor current is therefore explicit and lagged, with no Jacobian entry: Coss of
+                //   ~100 nF at 0 V against a 24 mOhm switch is an unstable explicit step, and every
+                //   real-MOSFET deck aborted with "timestep too small" within 30 ps..3.7 us (ABT #3481;
+                //   a 400 V step through 10 ohm into one Coss aborts the same way).
+                //   Why not ngspice's own 'C n1 n2 Q={...}' (its front end expands it to G + L + B, the
+                //   charge held as an inductor current): '.options cshunt' (which Kirchhoff decks set)
+                //   puts a capacitor on that inductor's node as well, which shunts the charge path; on a
+                //   400 V step through 10 ohm the node then followed the source as if Coss were absent.
+                //   Here a shunt capacitor on q__<name> is fed by the B source, not through Cq, and
+                //   qc__<name> is held at 0 V, so a shunt there carries no current: no error from cshunt.
+                //   Scale S = (v_last - v_first)/(q_last - q_first): the aux voltage spans the same range
+                //   as the terminal voltage, so the simulator's voltage tolerances (vntol, reltol) weigh
+                //   it like a node voltage. (Measured, ABT #3481, with a linear 220 pF table: an aux span
+                //   of 1 V, S = 1/q_span, aborted earlier than a plain 220 pF capacitor on all five hard
+                //   decks tried; with an aux span near the terminal span it behaved like the plain C.)
+                //   Reference q0 = Q(0) (the table's own interpolation) when 0 V is inside the table,
+                //   otherwise q_first. The charge is defined up to a constant, so q0 does not change the
+                //   current; it only makes a 'uic' start consistent: ngspice then starts Cq at the
+                //   voltage of its nodes' .ic (0 V, the aux nodes have none) and unset nodes at 0 V, so
+                //   Q(0) - q0 = 0. A deck whose '.ic' puts other than 0 V across the element starts with a
+                //   charge step of Q(v_ic) - q0 at t = 0 (a linear C would take its .ic voltage instead).
+                //   A table whose charge does not change at all (C = 0 on the whole range) has no scale
+                //   and is refused (InvalidValue).
                 // The atom states that a solver must refuse a solution outside [v_first, v_last]. A
                 // simulator cannot refuse. ngspice pwl() extrapolates its end segments linearly (verified
                 // in ngspice-45.2 src/spicelib/parser/ptfuncs.c PTpwl); what LTspice table() returns
@@ -1448,11 +1484,36 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 if (dialect == SpiceDialect::Ltspice) {
                     body << "C" << c.name << " " << n1 << " " << n2 << " Q=table(x" << table << ")\n";
                 } else {
+                    const double qSpan = vq.back().second - vq.front().second;
+                    if (!(qSpan > 0.0))
+                        throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.points",
+                            "CiasCircuitConverter: piecewiseLinearCharge '" + c.name + "' charge is " +
+                            num(vq.front().second) + " C at every breakpoint: no capacitance on the whole range");
+                    const double scale = (vq.back().first - vq.front().first) / qSpan;   // V per C
+                    double q0 = vq.front().second;
+                    if (vq.front().first <= 0.0 && 0.0 <= vq.back().first) {
+                        for (size_t k = 1; k < vq.size(); ++k) {
+                            if (vq[k].first >= 0.0) {
+                                const auto& [va, qa] = vq[k - 1];
+                                const auto& [vb, qb] = vq[k];
+                                q0 = qa + (qb - qa) * (0.0 - va) / (vb - va);
+                                break;
+                            }
+                        }
+                    }
                     const std::string sense = "Vsense_" + c.name;
+                    const std::string qsense = "Vqsense_" + c.name;
                     const std::string n_int = n1 + "__" + c.name;
+                    const std::string n_q = "q__" + c.name;
+                    const std::string n_qc = "qc__" + c.name;
+                    body << "* " << c.name << ": charge held by Cq_" << c.name << ": V(" << n_q << ") = S*(Q(v)-q0), S = "
+                         << num(scale) << " V/C, q0 = " << num(q0) << " C; F" << c.name << " carries dQ/dt\n";
                     body << sense << " " << n1 << " " << n_int << " DC 0\n";
-                    body << "B" << c.name << " " << n_int << " " << n2 << " I=ddt(pwl(V(" << n1 << "," << n2
-                         << ")" << table << "))\n";
+                    body << "B" << c.name << " " << n_q << " 0 V=" << num(scale) << "*(pwl(V(" << n1 << "," << n2
+                         << ")" << table << ")-(" << num(q0) << "))\n";
+                    body << "Cq_" << c.name << " " << n_q << " " << n_qc << " " << num(1.0 / scale) << "\n";
+                    body << qsense << " " << n_qc << " 0 DC 0\n";
+                    body << "F" << c.name << " " << n_int << " " << n2 << " " << qsense << " 1\n";
                 }
             }
             else if (nature == "piecewiseLinearDiode") {

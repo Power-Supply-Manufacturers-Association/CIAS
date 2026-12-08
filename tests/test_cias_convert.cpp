@@ -1375,16 +1375,49 @@ std::optional<std::string> field_of(const std::optional<CIAS::CiasConversionErro
 
 } // namespace
 
-TEST_CASE("piecewiseLinearCharge: ngspice B ddt(pwl) with a port-first sense, LTspice Q=table(x)", "[cias][pwlcharge]") {
+TEST_CASE("piecewiseLinearCharge: ngspice charge on an implicit aux capacitor with a port-first sense, LTspice Q=table(x)",
+          "[cias][pwlcharge]") {
     const json c = pwl_charge_circuit(pwl_points());
     const std::string ng = emit(c);
     CHECK_THAT(ng, ContainsSubstring("Vsense_Coss d d__Coss DC 0"));
-    CHECK_THAT(ng, ContainsSubstring("BCoss d__Coss s I=ddt(pwl(V(d,s), -1,-1e-09, 0,0, 10,1e-08, 400,4.9e-08))"));
+    // ABT #3481: the measured table, unchanged, drives V(q__Coss) = S*(Q(v) - q0) with S = v_span/q_span =
+    // 401/(4.9e-8 - (-1e-9)) = 8.02e9 V/C and q0 = Q(0) = 0; the charge sits on a real capacitor Cq = 1/S (an
+    // implicit state) whose low node is held at 0 V by the sense, and F drives its current dQ/dt from terminal 1
+    // to terminal 2. No ddt(): ngspice's ddt() is an explicit lagged finite difference with a zero Jacobian,
+    // which made every real-MOSFET deck abort.
+    CHECK_THAT(ng, ContainsSubstring(
+        "BCoss q__Coss 0 V=8020000000*(pwl(V(d,s), -1,-1e-09, 0,0, 10,1e-08, 400,4.9e-08)-(0))\n"
+        "Cq_Coss q__Coss qc__Coss 1.246882793e-10\n"
+        "Vqsense_Coss qc__Coss 0 DC 0\n"
+        "FCoss d__Coss s Vqsense_Coss 1\n"));
+    CHECK(ng.find("ddt(") == std::string::npos);
     // The range the atom is defined on is stated in the deck (a simulator cannot refuse outside it).
     CHECK_THAT(ng, ContainsSubstring("in [-1, 400] V"));
     const std::string lt = emit(c, CIAS::CircuitSimulator::Ltspice);
     CHECK_THAT(lt, ContainsSubstring("CCoss d s Q=table(x, -1,-1e-09, 0,0, 10,1e-08, 400,4.9e-08)"));
     CHECK_THAT(lt, ContainsSubstring("in [-1, 400] V"));
+}
+
+TEST_CASE("piecewiseLinearCharge: the charge reference is Q(0) inside the table, else the first charge; "
+          "a table with no capacitance is refused", "[cias][pwlcharge]") {
+    // 0 V inside a segment: q0 interpolates the table, Q(0) = -2e-9 + (6e-9 - -2e-9) * (0 - -2)/(2 - -2) = 2e-9.
+    json mid = json::array({{{"voltage", -2.0}, {"charge", -2e-9}},
+                            {{"voltage", 2.0}, {"charge", 6e-9}},
+                            {{"voltage", 400.0}, {"charge", 4.9e-8}}});
+    CHECK_THAT(emit(pwl_charge_circuit(mid)), ContainsSubstring("400,4.9e-08)-(2e-09))\n"));
+    // 0 V outside the table: q0 = the first charge.
+    json pos = json::array({{{"voltage", 1.0}, {"charge", 3e-9}}, {{"voltage", 5.0}, {"charge", 7e-9}}});
+    const std::string ng = emit(pwl_charge_circuit(pos));
+    CHECK_THAT(ng, ContainsSubstring("BCoss q__Coss 0 V=1000000000*(pwl(V(d,s), 1,3e-09, 5,7e-09)-(3e-09))\n"));
+    CHECK_THAT(ng, ContainsSubstring("Cq_Coss q__Coss qc__Coss 1e-09\n"));
+    // A charge that never changes has no scale (C = 0 everywhere): a typed refusal, not a guessed capacitor.
+    json flatQ = json::array({{{"voltage", 0.0}, {"charge", 1e-9}}, {{"voltage", 10.0}, {"charge", 1e-9}}});
+    auto e = catch_error([&] { emit(pwl_charge_circuit(flatQ)); });
+    CHECK(reason_of(e) == CIAS::CiasConversionReason::InvalidValue);
+    CHECK(field_of(e) == "behavioral.points");
+    // LTspice keeps its native Q=table() and needs no scale, so the same table is emitted there.
+    CHECK_THAT(emit(pwl_charge_circuit(flatQ), CIAS::CircuitSimulator::Ltspice),
+               ContainsSubstring("CCoss d s Q=table(x, 0,1e-09, 10,1e-09)"));
 }
 
 TEST_CASE("piecewiseLinearCharge: voltages must ascend strictly, charges must not decrease", "[cias][pwlcharge]") {
