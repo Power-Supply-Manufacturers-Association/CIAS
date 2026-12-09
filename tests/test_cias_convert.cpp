@@ -1378,6 +1378,7 @@ TEST_CASE("datasheet junction capacitance honours junctionCapacitanceVr and wins
 TEST_CASE("datasheet junction capacitance without a stated bias is the zero-bias CJO", "[cias][cj]") {
     json diode = {{"semiconductor", {{"diode", {{"manufacturerInfo", {{"name", "Vendor"},
                       {"datasheetInfo", {{"electrical", {{"forwardVoltage", 1.0},
+                                                         {"forwardVoltageAt", 1.0},
                                                          {"junctionCapacitance", 50e-12}}}}}}}}}}}};
     const std::string net = emit(one_diode_circuit(diode));
     CHECK(std::abs(card_param(net, "CJO") / 50e-12 - 1.0) < 1e-8);
