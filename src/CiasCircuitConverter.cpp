@@ -732,7 +732,20 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                         body << m.str() << "\n";
                     } else if (auto vf = optnum("forwardVoltage")) {
                         const double Vt = 0.025852;   // ngspice 27 °C thermal voltage
-                        const double i0 = optnum("forwardVoltageAt").value_or(1.0);
+                        // The test current belongs to the forward voltage: a Vf without its I_F is not a
+                        // point on the curve, and no assumed current stands in for it (MissingField).
+                        const auto i0opt = optnum("forwardVoltageAt");
+                        if (!i0opt && elec->contains("forwardVoltageAt"))
+                            throw CiasConversionError(CiasConversionReason::InvalidValue,
+                                "manufacturerInfo.datasheetInfo.electrical.forwardVoltageAt",
+                                "CiasCircuitConverter: diode '" + c.name + "' forwardVoltageAt has no numeric "
+                                "value (nominal/minimum/maximum)");
+                        if (!i0opt)
+                            throw CiasConversionError(CiasConversionReason::MissingField,
+                                "manufacturerInfo.datasheetInfo.electrical.forwardVoltageAt",
+                                "CiasCircuitConverter: diode '" + c.name + "' states a forwardVoltage without "
+                                "the forwardVoltageAt current it was measured at (no assumed current stands in)");
+                        const double i0 = *i0opt;
                         const double isat = i0 * std::exp(-*vf / Vt);
                         std::ostringstream m;
                         m << ".model " << model << " D(IS=" << num(isat) << " N=1 RS=1e-6" << cjParams;

@@ -1760,3 +1760,22 @@ TEST_CASE("diode modelParams {is, n, rs} is the forward card; C_j, TT and BV sti
     CHECK_THAT(emit(one_diode_circuit(atom({{"is", 1e-9}, {"n", 1.5}, {"rs", 0.0}}))),
                ContainsSubstring("D(IS=1e-09 N=1.5 RS=0 CJO="));
 }
+
+// A single-point card needs the current its forward voltage was measured at: no assumed 1 A stands in for it.
+TEST_CASE("diode single-point card: forwardVoltage without forwardVoltageAt is refused (MissingField)",
+          "[cias][diodecard]") {
+    auto atom = [](json elec) {
+        return json{{"semiconductor", {{"diode", {{"manufacturerInfo", {{"name", "Vendor"},
+                      {"datasheetInfo", {{"electrical", elec}}}}}}}}}};
+    };
+    // Stated point: IS = 10 A * exp(-1.5 V / Vt), N = 1.
+    CHECK_THAT(emit(one_diode_circuit(atom({{"forwardVoltage", 1.5}, {"forwardVoltageAt", 10.0}}))),
+               ContainsSubstring(" N=1 RS=1e-6"));
+    const auto missing = catch_error([&] { emit(one_diode_circuit(atom({{"forwardVoltage", 1.5}}))); });
+    CHECK(reason_of(missing) == CIAS::CiasConversionReason::MissingField);
+    CHECK(field_of(missing) == std::optional<std::string>("manufacturerInfo.datasheetInfo.electrical.forwardVoltageAt"));
+    const auto unreadable = catch_error([&] {
+        emit(one_diode_circuit(atom({{"forwardVoltage", 1.5}, {"forwardVoltageAt", json::object()}}))); });
+    CHECK(reason_of(unreadable) == CIAS::CiasConversionReason::InvalidValue);
+    CHECK(field_of(unreadable) == std::optional<std::string>("manufacturerInfo.datasheetInfo.electrical.forwardVoltageAt"));
+}
