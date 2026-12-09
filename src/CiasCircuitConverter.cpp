@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <optional>
+#include <array>
 #include <regex>
 
 namespace CIAS {
@@ -686,7 +687,50 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                     // requirement, converted to CJO at the stated reverse bias (both branches: an
                     // ideal-forward diode with a design C_j still gets its capacitance).
                     const std::string cjParams = diode_junction_capacitance_params(elec, d, c.name);
-                    if (auto vf = optnum("forwardVoltage")) {
+                    // The forward card stated by the atom (SAS fits it to the part's V_F(I_F) curve, decision 10
+                    // 2026-12-08 evening): datasheetInfo.modelParams {is, n, rs}, all three or none. It replaces
+                    // the single-point IS below; C_j, TT and BV still come from electrical, as for every card.
+                    const json* mp = nullptr;
+                    if (dev.contains("manufacturerInfo") && dev.at("manufacturerInfo").is_object()) {
+                        const json& mi = dev.at("manufacturerInfo");
+                        if (mi.contains("datasheetInfo") && mi.at("datasheetInfo").is_object()
+                            && mi.at("datasheetInfo").contains("modelParams"))
+                            mp = &mi.at("datasheetInfo").at("modelParams");
+                    }
+                    std::optional<std::array<double, 3>> card;   // IS, N, RS
+                    if (mp && (mp->contains("is") || mp->contains("n") || mp->contains("rs"))) {
+                        std::array<double, 3> p{};
+                        const char* keys[3] = {"is", "n", "rs"};
+                        for (int k = 0; k < 3; ++k) {
+                            const std::string f = std::string("manufacturerInfo.datasheetInfo.modelParams.") + keys[k];
+                            if (!mp->contains(keys[k]))
+                                throw CiasConversionError(CiasConversionReason::MissingField, f,
+                                    "CiasCircuitConverter: diode '" + c.name + "' states a forward card in "
+                                    "modelParams without " + keys[k] + " (is, n and rs come together)");
+                            const json& x = mp->at(keys[k]);
+                            if (!x.is_number() || !std::isfinite(x.get<double>()))
+                                throw CiasConversionError(CiasConversionReason::InvalidValue, f,
+                                    "CiasCircuitConverter: diode '" + c.name + "' modelParams." + keys[k] +
+                                    " is not a finite number: " + x.dump());
+                            p[k] = x.get<double>();
+                        }
+                        if (!(p[0] > 0.0) || !(p[1] > 0.0) || p[2] < 0.0)
+                            throw CiasConversionError(CiasConversionReason::InvalidValue,
+                                "manufacturerInfo.datasheetInfo.modelParams",
+                                "CiasCircuitConverter: diode '" + c.name + "' modelParams needs is > 0, n > 0, "
+                                "rs >= 0 (is " + num(p[0]) + ", n " + num(p[1]) + ", rs " + num(p[2]) + ")");
+                        card = p;
+                    }
+                    if (card) {
+                        std::ostringstream m;
+                        m << ".model " << model << " D(IS=" << num((*card)[0]) << " N=" << num((*card)[1])
+                          << " RS=" << num((*card)[2]) << cjParams;
+                        if (auto trr = optnum("reverseRecoveryTime"))  m << " TT="  << num(*trr);
+                        if (auto bv  = optnum("breakdownVoltage"))     m << " BV="  << num(*bv);
+                        else if (auto rv = optnum("reverseVoltage"))   m << " BV="  << num(*rv);
+                        m << ")";
+                        body << m.str() << "\n";
+                    } else if (auto vf = optnum("forwardVoltage")) {
                         const double Vt = 0.025852;   // ngspice 27 °C thermal voltage
                         const double i0 = optnum("forwardVoltageAt").value_or(1.0);
                         const double isat = i0 * std::exp(-*vf / Vt);

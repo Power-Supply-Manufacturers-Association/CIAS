@@ -1722,3 +1722,41 @@ TEST_CASE("emitter refusals carry a reason enum", "[cias][typed]") {
     badEp["connections"][0]["endpoints"][0] = {{"component", "R1"}};   // neither a pin nor a port endpoint
     CHECK(reason_of(catch_error([&] { emit(badEp); })) == CIAS::CiasConversionReason::InvalidValue);
 }
+
+// ═══ Decision 10 (2026-12-08 evening): the forward card SAS fits to the curve, stated as modelParams {is, n, rs} ═══
+TEST_CASE("diode modelParams {is, n, rs} is the forward card; C_j, TT and BV still from electrical",
+          "[cias][diodecard]") {
+    // The atom SAS builds for a fitted diode (values: a test input of the right magnitudes).
+    auto atom = [](json mp) {
+        return json{{"semiconductor", {{"diode", {{"manufacturerInfo", {{"name", "Vendor"},
+                      {"datasheetInfo", {{"electrical", {{"forwardVoltage", 1.5}, {"forwardVoltageAt", 10.0},
+                                                         {"reverseVoltage", 1200.0},
+                                                         {"junctionCapacitance", 50e-12},
+                                                         {"reverseRecoveryTime", 2e-8}}},
+                                         {"modelParams", mp}}}}}}}}}};
+    };
+    const std::string net = emit(one_diode_circuit(atom({{"is", 1.53e-9}, {"n", 1.988}, {"rs", 0.0371}})));
+    CHECK_THAT(net, ContainsSubstring(".model D_D1 D(IS=1.53e-09 N=1.988 RS=0.0371 CJO="));
+    CHECK_THAT(net, ContainsSubstring(" TT=2e-08 BV=1200)"));
+    CHECK(std::abs(card_param(net, "CJO") / 50e-12 - 1.0) < 1e-8);
+    // Without modelParams: the single-point card (IS from 1.5 V at 10 A, N = 1), as before.
+    json noMp = atom(json::object());
+    noMp["semiconductor"]["diode"]["manufacturerInfo"]["datasheetInfo"].erase("modelParams");
+    CHECK_THAT(emit(one_diode_circuit(noMp)), ContainsSubstring(" N=1 RS=1e-6 CJO="));
+    // Other stored modelParams keys alone (no is/n/rs) do not make a forward card.
+    CHECK_THAT(emit(one_diode_circuit(atom({{"cj0", 1e-10}}))), ContainsSubstring(" N=1 RS=1e-6 CJO="));
+
+    // is, n, rs come together, finite, is > 0, n > 0, rs >= 0.
+    const auto partial = catch_error([&] { emit(one_diode_circuit(atom({{"is", 1e-9}, {"n", 1.5}}))); });
+    CHECK(reason_of(partial) == CIAS::CiasConversionReason::MissingField);
+    CHECK(field_of(partial) == std::optional<std::string>("manufacturerInfo.datasheetInfo.modelParams.rs"));
+    CHECK(reason_of(catch_error([&] { emit(one_diode_circuit(atom({{"is", 0.0}, {"n", 1.5}, {"rs", 0.01}}))); }))
+          == CIAS::CiasConversionReason::InvalidValue);
+    CHECK(reason_of(catch_error([&] { emit(one_diode_circuit(atom({{"is", 1e-9}, {"n", 1.5}, {"rs", -0.01}}))); }))
+          == CIAS::CiasConversionReason::InvalidValue);
+    CHECK(reason_of(catch_error([&] { emit(one_diode_circuit(atom({{"is", "1e-9"}, {"n", 1.5}, {"rs", 0.01}}))); }))
+          == CIAS::CiasConversionReason::InvalidValue);
+    // With RS = 0 (a card on the RS >= 0 bound) the card is still emitted.
+    CHECK_THAT(emit(one_diode_circuit(atom({{"is", 1e-9}, {"n", 1.5}, {"rs", 0.0}}))),
+               ContainsSubstring("D(IS=1e-09 N=1.5 RS=0 CJO="));
+}
