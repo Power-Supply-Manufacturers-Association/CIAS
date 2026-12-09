@@ -15,10 +15,14 @@
 namespace CIAS {
 
 // piecewiseLinearCharge (ngspice): lag of the Norton realisation, (Rb + Rs) * Cq. The terminal current is dQ/dt
-// through a first-order lag of this time constant (corner 1.6 THz): |i - dQ/dt| <= tau * max|d2Q/dt2|, and the
-// charge delivered trails Q(v) - q0 by tau * i. Measured (RC step 400 V / 10 ohm into the C3M0021120K table vs an
-// ODE reference): 1e-12..1e-14 s all give max 0.04..0.064 V, rms 0.002..0.0045 V, the same as the 8bd6021 form.
-constexpr double kPwlChargeTau = 1e-13;
+// through a first-order lag of this time constant (corner 16 THz): |i - dQ/dt| <= tau * max|d2Q/dt2|, and the
+// charge delivered trails Q(v) - q0 by tau * i (at 100 A that is 1 pC, against the nC of a Coss).
+// Measured (RC step 400 V / 10 ohm into the C3M0021120K table vs an ODE reference): 1e-12..1e-14 s all give
+// max 0.044..0.064 V, rms 0.002..0.0045 V, the same as the 8bd6021 form: the lag is not the dominant error.
+// Why 1e-14 s: the real llc deck aborts at 1e-12 s (71 us, on a body-diode node) and completes from 3e-13 s down
+// to 1e-15 s; 1e-14 s sits a factor 30 below the abort and a factor 10 above the smallest value tested. It is
+// also faster than 1e-13 s on the slow decks (cllc 235 s vs 250 s, pshb 18.6 s vs 23.4 s), same Vout.
+constexpr double kPwlChargeTau = 1e-14;
 
 namespace {
 
@@ -1548,13 +1552,13 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 //     Rqs_<name> qc__<name> 0 R0                  V(qc__)/R0 = that current
                 //     G<name>   n1 n2 qc__<name> 0 1/R0          drives it n1 -> n2
                 //   S = 1/C_max (C_max = the largest segment capacitance of the table), R0 = tau*S/2 with
-                //   tau = kPwlChargeTau = 1e-13 s, so (Rb + Rqs)*Cq = tau.
+                //   tau = kPwlChargeTau = 1e-14 s, so (Rb + Rqs)*Cq = tau.
                 //   APPROXIMATION (stated, bounded): the terminal current is dQ/dt through a first-order lag
-                //   of tau (corner 1.6 THz): |i - dQ/dt| <= tau * max|d2Q/dt2|, and the delivered charge
+                //   of tau (corner 16 THz): |i - dQ/dt| <= tau * max|d2Q/dt2|, and the delivered charge
                 //   trails Q(v) - q0 by tau * i. Measured (RC step 400 V / 10 ohm into the C3M0021120K
                 //   table vs an ODE reference): tau 1e-14..1e-12 give max 0.044..0.064 V, rms
                 //   0.002..0.0045 V, no worse than the exact-current form below (max 0.0645 V, rms
-                //   0.0045 V): at tau = 1e-13 s the lag is not the dominant error.
+                //   0.0045 V): at tau = 1e-14 s the lag is not the dominant error.
                 //   Why no voltage-source branch: an MNA branch current (of a V, E, B V= or 0 V sense
                 //   source) is a Newton-checked unknown, tested against abstol (1e-9 A). If a capacitor's
                 //   current flows through one, it is C*dv/h; between Newton iterations a node voltage moves

@@ -1538,14 +1538,14 @@ TEST_CASE("piecewiseLinearCharge: ngspice charge on an implicit aux capacitor in
     // q__Coss with Rb = R0 to ground (open-circuit V(q__Coss) = S*(Q(v) - q0)); the charge sits on a real
     // capacitor Cq = 1/S (an implicit state) returned to ground through Rqs = R0, and G mirrors V(qc__Coss)/R0
     // from terminal 1 to terminal 2. S = 1/C_max: the segments are 1 nF, 1 nF and 0.1 nF, so C_max = 1e-9 F,
-    // S = 1e9 V/C; tau = 1e-13 s, R0 = tau*S/2 = 5e-5 ohm, S/R0 = 2e13, 1/R0 = 20000; q0 = Q(0) = 0. No ddt():
+    // S = 1e9 V/C; tau = 1e-14 s, R0 = tau*S/2 = 5e-6 ohm, S/R0 = 2e14, 1/R0 = 200000; q0 = Q(0) = 0. No ddt():
     // ngspice's ddt() is an explicit lagged finite difference with a zero Jacobian (ABT #3481).
     CHECK_THAT(ng, ContainsSubstring(
-        "BCoss 0 q__Coss I=2e+13*(pwl(V(d,s), -1,-1e-09, 0,0, 10,1e-08, 400,4.9e-08)-(0))\n"
-        "Rb_Coss q__Coss 0 5e-05\n"
+        "BCoss 0 q__Coss I=2e+14*(pwl(V(d,s), -1,-1e-09, 0,0, 10,1e-08, 400,4.9e-08)-(0))\n"
+        "Rb_Coss q__Coss 0 5e-06\n"
         "Cq_Coss q__Coss qc__Coss 1e-09\n"
-        "Rqs_Coss qc__Coss 0 5e-05\n"
-        "GCoss d s qc__Coss 0 20000\n"));
+        "Rqs_Coss qc__Coss 0 5e-06\n"
+        "GCoss d s qc__Coss 0 200000\n"));
     CHECK(ng.find("ddt(") == std::string::npos);
     // The range the atom is defined on is stated in the deck (a simulator cannot refuse outside it).
     CHECK_THAT(ng, ContainsSubstring("in [-1, 400] V"));
@@ -1589,7 +1589,7 @@ TEST_CASE("piecewiseLinearCharge: the charge reference is Q(0) inside the table,
     // 0 V outside the table: q0 = the first charge.
     json pos = json::array({{{"voltage", 1.0}, {"charge", 3e-9}}, {{"voltage", 5.0}, {"charge", 7e-9}}});
     const std::string ng = emit(pwl_charge_circuit(pos));
-    CHECK_THAT(ng, ContainsSubstring("BCoss 0 q__Coss I=2e+13*(pwl(V(d,s), 1,3e-09, 5,7e-09)-(3e-09))\n"));
+    CHECK_THAT(ng, ContainsSubstring("BCoss 0 q__Coss I=2e+14*(pwl(V(d,s), 1,3e-09, 5,7e-09)-(3e-09))\n"));
     CHECK_THAT(ng, ContainsSubstring("Cq_Coss q__Coss qc__Coss 1e-09\n"));
     // A charge that never changes has no scale (C = 0 everywhere): a typed refusal, not a guessed capacitor.
     json flatQ = json::array({{{"voltage", 0.0}, {"charge", 1e-9}}, {{"voltage", 10.0}, {"charge", 1e-9}}});
