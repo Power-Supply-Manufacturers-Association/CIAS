@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -1526,30 +1527,56 @@ std::optional<std::string> field_of(const std::optional<CIAS::CiasConversionErro
 
 } // namespace
 
-TEST_CASE("piecewiseLinearCharge: ngspice charge on an implicit aux capacitor driven straight onto the port, LTspice Q=table(x)",
+TEST_CASE("piecewiseLinearCharge: ngspice charge on an implicit aux capacitor in Norton form, LTspice Q=table(x)",
           "[cias][pwlcharge]") {
     const json c = pwl_charge_circuit(pwl_points());
     const std::string ng = emit(c);
-    // No series sense source on the port: I(Vqsense_Coss) is already the terminal current (F has gain 1), and the
-    // extra node a 'Vsense_Coss d d__Coss DC 0' added made the cuk/llc decks abort (decision 2026-12-08).
+    // No series sense source on the port (decision 2026-12-08).
     CHECK(ng.find("Vsense_Coss") == std::string::npos);
     CHECK(ng.find("d__Coss") == std::string::npos);
-    // ABT #3481: the measured table, unchanged, drives V(q__Coss) = S*(Q(v) - q0) with S = v_span/q_span =
-    // 401/(4.9e-8 - (-1e-9)) = 8.02e9 V/C and q0 = Q(0) = 0; the charge sits on a real capacitor Cq = 1/S (an
-    // implicit state) whose low node is held at 0 V by the sense, and F drives its current dQ/dt from terminal 1
-    // to terminal 2. No ddt(): ngspice's ddt() is an explicit lagged finite difference with a zero Jacobian,
-    // which made every real-MOSFET deck abort.
+    // The measured table, unchanged, feeds a Norton source (2/tau)*(Q(v) - q0) = (S/R0)*(Q(v) - q0) into
+    // q__Coss with Rb = R0 to ground (open-circuit V(q__Coss) = S*(Q(v) - q0)); the charge sits on a real
+    // capacitor Cq = 1/S (an implicit state) returned to ground through Rqs = R0, and G mirrors V(qc__Coss)/R0
+    // from terminal 1 to terminal 2. S = 1/C_max: the segments are 1 nF, 1 nF and 0.1 nF, so C_max = 1e-9 F,
+    // S = 1e9 V/C; tau = 1e-13 s, R0 = tau*S/2 = 5e-5 ohm, S/R0 = 2e13, 1/R0 = 20000; q0 = Q(0) = 0. No ddt():
+    // ngspice's ddt() is an explicit lagged finite difference with a zero Jacobian (ABT #3481).
     CHECK_THAT(ng, ContainsSubstring(
-        "BCoss q__Coss 0 V=8020000000*(pwl(V(d,s), -1,-1e-09, 0,0, 10,1e-08, 400,4.9e-08)-(0))\n"
-        "Cq_Coss q__Coss qc__Coss 1.246882793e-10\n"
-        "Vqsense_Coss qc__Coss 0 DC 0\n"
-        "FCoss d s Vqsense_Coss 1\n"));
+        "BCoss 0 q__Coss I=2e+13*(pwl(V(d,s), -1,-1e-09, 0,0, 10,1e-08, 400,4.9e-08)-(0))\n"
+        "Rb_Coss q__Coss 0 5e-05\n"
+        "Cq_Coss q__Coss qc__Coss 1e-09\n"
+        "Rqs_Coss qc__Coss 0 5e-05\n"
+        "GCoss d s qc__Coss 0 20000\n"));
     CHECK(ng.find("ddt(") == std::string::npos);
     // The range the atom is defined on is stated in the deck (a simulator cannot refuse outside it).
     CHECK_THAT(ng, ContainsSubstring("in [-1, 400] V"));
     const std::string lt = emit(c, CIAS::CircuitSimulator::Ltspice);
     CHECK_THAT(lt, ContainsSubstring("CCoss d s Q=table(x, -1,-1e-09, 0,0, 10,1e-08, 400,4.9e-08)"));
     CHECK_THAT(lt, ContainsSubstring("in [-1, 400] V"));
+}
+
+TEST_CASE("piecewiseLinearCharge: no voltage-source branch carries the charge current", "[cias][pwlcharge]") {
+    // Root cause of the 2026-12-09 aborts (cuk, cllc): a branch current of a V, E or B V= source (or the
+    // controlling source of an F/H) is a Newton-checked unknown with abstol 1e-9 A. A capacitor current C*dv/h
+    // flowing through one moves by (C/h)*dv between Newton iterations, which grows as 1/h near a switching edge,
+    // and the timestep spirals to "timestep too small". The element must therefore put no capacitor current
+    // on a branch-current unknown: its ngspice emission has no V/E/F/H element and no B with V=.
+    const std::string ng = emit(pwl_charge_circuit(pwl_points()));
+    std::istringstream in(ng);
+    std::string line;
+    int elementLines = 0;
+    while (std::getline(in, line)) {
+        if (line.empty() || line[0] == '*' || line[0] == '.') continue;
+        if (line.find("Coss") == std::string::npos) continue;   // only this element's own lines
+        ++elementLines;
+        const char k = static_cast<char>(std::toupper(static_cast<unsigned char>(line[0])));
+        INFO(line);
+        CHECK(k != 'V');
+        CHECK(k != 'E');
+        CHECK(k != 'F');
+        CHECK(k != 'H');
+        if (k == 'B') CHECK(line.find(" V=") == std::string::npos);
+    }
+    CHECK(elementLines == 5);   // B, Rb, Cq, Rqs, G
 }
 
 TEST_CASE("piecewiseLinearCharge: the charge reference is Q(0) inside the table, else the first charge; "
@@ -1562,7 +1589,7 @@ TEST_CASE("piecewiseLinearCharge: the charge reference is Q(0) inside the table,
     // 0 V outside the table: q0 = the first charge.
     json pos = json::array({{{"voltage", 1.0}, {"charge", 3e-9}}, {{"voltage", 5.0}, {"charge", 7e-9}}});
     const std::string ng = emit(pwl_charge_circuit(pos));
-    CHECK_THAT(ng, ContainsSubstring("BCoss q__Coss 0 V=1000000000*(pwl(V(d,s), 1,3e-09, 5,7e-09)-(3e-09))\n"));
+    CHECK_THAT(ng, ContainsSubstring("BCoss 0 q__Coss I=2e+13*(pwl(V(d,s), 1,3e-09, 5,7e-09)-(3e-09))\n"));
     CHECK_THAT(ng, ContainsSubstring("Cq_Coss q__Coss qc__Coss 1e-09\n"));
     // A charge that never changes has no scale (C = 0 everywhere): a typed refusal, not a guessed capacitor.
     json flatQ = json::array({{{"voltage", 0.0}, {"charge", 1e-9}}, {{"voltage", 10.0}, {"charge", 1e-9}}});

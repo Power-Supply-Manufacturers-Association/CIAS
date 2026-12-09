@@ -14,6 +14,12 @@
 
 namespace CIAS {
 
+// piecewiseLinearCharge (ngspice): lag of the Norton realisation, (Rb + Rs) * Cq. The terminal current is dQ/dt
+// through a first-order lag of this time constant (corner 1.6 THz): |i - dQ/dt| <= tau * max|d2Q/dt2|, and the
+// charge delivered trails Q(v) - q0 by tau * i. Measured (RC step 400 V / 10 ohm into the C3M0021120K table vs an
+// ODE reference): 1e-12..1e-14 s all give max 0.04..0.064 V, rms 0.002..0.0045 V, the same as the 8bd6021 form.
+constexpr double kPwlChargeTau = 1e-13;
+
 namespace {
 
 std::string num(double v) {
@@ -1534,22 +1540,41 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 // is linear between them, so the capacitance is constant on each segment. Used for a
                 // MOSFET's Coss lowered from SAS curves.cossVsVds.
                 //   LTspice: C<name> n1 n2 Q=table(x, v1,q1, ...)
-                //   ngspice: the charge is held by a real capacitor, so the integration is implicit:
-                //     B<name>        q__<name> 0 V=S*(pwl(V(n1,n2), v1,q1, ...)-q0)   aux voltage S*(Q(v)-q0)
-                //     Cq_<name>      q__<name> qc__<name> 1/S                   its current is dQ/dt
-                //     Vqsense_<name> qc__<name> 0 DC 0                          senses that current
-                //     F<name>        n1 n2 Vqsense_<name> 1                     and drives it n1 -> n2
-                //   The terminal current is I(Vqsense_<name>) (F has gain 1), so no series sense source
-                //   is emitted on n1. Until 2026-12-08 a 'Vsense_<name> n1 n1__<name> DC 0' sat in series
-                //   (kept from the ddt() emission); it measured nothing new, and the extra node it adds
-                //   made decks abort: the Kirchhoff llc real deck aborts with it and completes without it,
-                //   and the old synthetic cuk deck (plain 1 nF Coss) aborts once only that 0 V source is
-                //   put in series with its Coss.
+                //   ngspice: the charge is held by a real capacitor, so the integration is implicit, and no
+                //   voltage-source branch carries dQ/dt (Norton form):
+                //     B<name>   0 q__<name> I=(S/R0)*(pwl(V(n1,n2), v1,q1, ...)-q0)   Norton source
+                //     Rb_<name> q__<name> 0 R0                    open-circuit V(q__) = S*(Q(v)-q0)
+                //     Cq_<name> q__<name> qc__<name> 1/S          its current is dQ/dt (lagged, below)
+                //     Rqs_<name> qc__<name> 0 R0                  V(qc__)/R0 = that current
+                //     G<name>   n1 n2 qc__<name> 0 1/R0          drives it n1 -> n2
+                //   S = 1/C_max (C_max = the largest segment capacitance of the table), R0 = tau*S/2 with
+                //   tau = kPwlChargeTau = 1e-13 s, so (Rb + Rqs)*Cq = tau.
+                //   APPROXIMATION (stated, bounded): the terminal current is dQ/dt through a first-order lag
+                //   of tau (corner 1.6 THz): |i - dQ/dt| <= tau * max|d2Q/dt2|, and the delivered charge
+                //   trails Q(v) - q0 by tau * i. Measured (RC step 400 V / 10 ohm into the C3M0021120K
+                //   table vs an ODE reference): tau 1e-14..1e-12 give max 0.044..0.064 V, rms
+                //   0.002..0.0045 V, no worse than the exact-current form below (max 0.0645 V, rms
+                //   0.0045 V): at tau = 1e-13 s the lag is not the dominant error.
+                //   Why no voltage-source branch: an MNA branch current (of a V, E, B V= or 0 V sense
+                //   source) is a Newton-checked unknown, tested against abstol (1e-9 A). If a capacitor's
+                //   current flows through one, it is C*dv/h; between Newton iterations a node voltage moves
+                //   legitimately by up to its own tolerance, which moves that current by (C/h)*dv, growing
+                //   as 1/h. Near a switching edge h gets small, Newton cannot meet 1e-9 A, the step is cut,
+                //   C/h grows: a spiral to "timestep too small". Until 2026-12-09 this element was
+                //   'B q__ 0 V=S*(Q-q0)', 'Cq q__ qc__ 1/S', 'Vqsense qc__ 0 DC 0', 'F n1 n2 Vqsense 1':
+                //   the real cuk and cllc decks aborted with it (cllc on the Vqsense branch); controlled
+                //   tests on a synthetic cuk with a plain 1 nF Coss showed the same abort whenever a C's
+                //   current ran through any V-type branch (a 0 V sense in series, a B V= or a linear E
+                //   driving a C, even 1e-18 F), none without one, and none with abstol raised to 1e-3 A.
+                //   In the Norton form every unknown is a node voltage: q__ moves at most as fast as the
+                //   port (dV(q__)/dv = C(v)/C_max <= 1) and qc__ is R0 times the current.
+                //   Why S = 1/C_max: the aux voltage then never outruns the port voltage, so the voltage
+                //   tolerances (vntol, reltol) weigh it like a node voltage; an aux much larger than the
+                //   port (S = 1e12 on a 1 nF table) aborted.
                 //   The table is the producer's breakpoints, unchanged: Q(v) is the measured curve exactly
                 //   (linear between breakpoints, as the atom states); nothing is smoothed, thinned or
-                //   linearised. Cq's current is (1/S)*d(S*(Q-q0))/dt = dQ/dt, integrated by the transient
-                //   method like any capacitor's, so the element conserves charge, and the Jacobian carries
-                //   C(v) = dQ/dv through the pwl derivative.
+                //   linearised. Cq is integrated by the transient method like any capacitor, so the element
+                //   conserves charge, and the Jacobian carries C(v) = dQ/dv through the pwl derivative.
                 //   Why not B I=ddt(pwl(...)) (the emission until ABT #3481): ngspice's ddt() is not
                 //   integrated by the transient method. PTddt (ngspice src/spicelib/parser/ptfuncs.c)
                 //   returns a finite difference of its argument over PREVIOUS accepted time points, and
@@ -1562,13 +1587,9 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 //   charge held as an inductor current): '.options cshunt' (which Kirchhoff decks set)
                 //   puts a capacitor on that inductor's node as well, which shunts the charge path; on a
                 //   400 V step through 10 ohm the node then followed the source as if Coss were absent.
-                //   Here a shunt capacitor on q__<name> is fed by the B source, not through Cq, and
-                //   qc__<name> is held at 0 V, so a shunt there carries no current: no error from cshunt.
-                //   Scale S = (v_last - v_first)/(q_last - q_first): the aux voltage spans the same range
-                //   as the terminal voltage, so the simulator's voltage tolerances (vntol, reltol) weigh
-                //   it like a node voltage. (Measured, ABT #3481, with a linear 220 pF table: an aux span
-                //   of 1 V, S = 1/q_span, aborted earlier than a plain 220 pF capacitor on all five hard
-                //   decks tried; with an aux span near the terminal span it behaved like the plain C.)
+                //   Here a shunt capacitor on q__<name> is fed by the Norton source (error i_shunt*R0, a
+                //   few mV at most), and one on qc__<name> sits in parallel with R0 (pole R0*cshunt, far
+                //   above the lag corner): no error of note from cshunt.
                 //   Reference q0 = Q(0) (the table's own interpolation) when 0 V is inside the table,
                 //   otherwise q_first. The charge is defined up to a constant, so q0 does not change the
                 //   current; it only makes a 'uic' start consistent: ngspice then starts Cq at the
@@ -1639,7 +1660,11 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                         throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.points",
                             "CiasCircuitConverter: piecewiseLinearCharge '" + c.name + "' charge is " +
                             num(vq.front().second) + " C at every breakpoint: no capacitance on the whole range");
-                    const double scale = (vq.back().first - vq.front().first) / qSpan;   // V per C
+                    double cMax = 0.0;   // the largest segment capacitance; > 0 because the charge rises somewhere
+                    for (size_t k = 1; k < vq.size(); ++k)
+                        cMax = std::max(cMax, (vq[k].second - vq[k - 1].second) / (vq[k].first - vq[k - 1].first));
+                    const double scale = 1.0 / cMax;   // V per C
+                    const double r0 = kPwlChargeTau * scale / 2.0;   // Rb = Rs = r0, so (Rb + Rs) * Cq = tau
                     double q0 = vq.front().second;
                     if (vq.front().first <= 0.0 && 0.0 <= vq.back().first) {
                         for (size_t k = 1; k < vq.size(); ++k) {
@@ -1651,16 +1676,19 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                             }
                         }
                     }
-                    const std::string qsense = "Vqsense_" + c.name;
                     const std::string n_q = "q__" + c.name;
                     const std::string n_qc = "qc__" + c.name;
-                    body << "* " << c.name << ": charge held by Cq_" << c.name << ": V(" << n_q << ") = S*(Q(v)-q0), S = "
-                         << num(scale) << " V/C, q0 = " << num(q0) << " C; F" << c.name << " carries dQ/dt\n";
-                    body << "B" << c.name << " " << n_q << " 0 V=" << num(scale) << "*(pwl(V(" << n1 << "," << n2
+                    body << "* " << c.name << ": charge held by Cq_" << c.name << " = 1/S, S = " << num(scale)
+                         << " V/C (1/the largest segment C), q0 = " << num(q0) << " C; B" << c.name << " and Rb_"
+                         << c.name << " (Norton) drive V(" << n_q << ") = S*(Q(v)-q0); the terminal current is V("
+                         << n_qc << ")/Rqs_" << c.name << " = dQ/dt through a " << num(kPwlChargeTau)
+                         << " s lag; G" << c.name << " carries it\n";
+                    body << "B" << c.name << " 0 " << n_q << " I=" << num(scale / r0) << "*(pwl(V(" << n1 << "," << n2
                          << ")" << table << ")-(" << num(q0) << "))\n";
+                    body << "Rb_" << c.name << " " << n_q << " 0 " << num(r0) << "\n";
                     body << "Cq_" << c.name << " " << n_q << " " << n_qc << " " << num(1.0 / scale) << "\n";
-                    body << qsense << " " << n_qc << " 0 DC 0\n";
-                    body << "F" << c.name << " " << n1 << " " << n2 << " " << qsense << " 1\n";
+                    body << "Rqs_" << c.name << " " << n_qc << " 0 " << num(r0) << "\n";
+                    body << "G" << c.name << " " << n1 << " " << n2 << " " << n_qc << " 0 " << num(1.0 / r0) << "\n";
                 }
             }
             else if (nature == "piecewiseLinearDiode") {
