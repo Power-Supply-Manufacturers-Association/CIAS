@@ -1,0 +1,22 @@
+{
+  "name": "bridge-rectifier-by-uri",
+  "ports": [
+    {"name": "AC1"},
+    {"name": "AC2"},
+    {"name": "DCP"},
+    {"name": "DCN"}
+  ],
+  "components": [
+    {"name": "D1", "data": "TAS/data/diodes.ndjson?partNumber=UF4007&manufacturer=Vishay"},
+    {"name": "D2", "data": "TAS/data/diodes.ndjson?partNumber=UF4007&manufacturer=Vishay"},
+    {"name": "D3", "data": "TAS/data/diodes.ndjson?partNumber=UF4007&manufacturer=Taiwan Semiconductor"},
+    {"name": "D4", "data": "TAS/data/diodes.ndjson?partNumber=UF4007&manufacturer=Taiwan Semiconductor"},
+    {"name": "C1", "data": "TAS/data/capacitors.ndjson?partNumber=EEHZA1H220P"}
+  ],
+  "connections": [
+    {"name": "ac1", "endpoints": [{"component": "D1", "pin": "anode"}, {"component": "D3", "pin": "cathode"}, {"port": "AC1"}]},
+    {"name": "ac2", "endpoints": [{"component": "D2", "pin": "anode"}, {"component": "D4", "pin": "cathode"}, {"port": "AC2"}]},
+    {"name": "dcp", "endpoints": [{"component": "D1", "pin": "cathode"}, {"component": "D2", "pin": "cathode"}, {"component": "C1", "pin": "1"}, {"port": "DCP"}]},
+    {"name": "dcn", "endpoints": [{"component": "D3", "pin": "anode"}, {"component": "D4", "pin": "anode"}, {"component": "C1", "pin": "2"}, {"port": "DCN"}]}
+  ]
+}
