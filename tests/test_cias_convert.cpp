@@ -24,6 +24,8 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <regex>
+#include <algorithm>
 #include "CiasCircuitConverter.hpp"
 
 using json = nlohmann::json;
@@ -1622,6 +1624,212 @@ TEST_CASE("piecewiseLinearCharge: voltages must ascend strictly, charges must no
     noPts["components"][0]["data"]["behavioral"].erase("points");
     auto e4 = catch_error([&] { emit(noPts); });
     CHECK(reason_of(e4) == CIAS::CiasConversionReason::MissingField);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Continuous Coss (Alf, 2026-12-08 evening and 2026-12-10): the PEAS piecewiseLinearCapacitance nature.
+// C(v) linear between breakpoints; ngspice: the Norton realisation of piecewiseLinearCharge with the closed-form
+// quadratic Q(v) as a uramp sum, closed so C holds at the end values; LTspice: C ... Q=<same in x>.
+// Every refusal asserted on its reason enum and field.
+// ─────────────────────────────────────────────────────────────────────────────
+
+namespace {
+
+json pwl_cap_circuit(json points) {
+    json beh = {{"behavioral", {{"nature", "piecewiseLinearCapacitance"}, {"points", points}}},
+                {"inputs", {{"designRequirements", json::object()}}}};
+    return {{"name", "coss"},
+            {"ports", json::array({{{"name", "d"}}, {{"name", "s"}}})},
+            {"components", json::array({{{"name", "Coss"}, {"data", beh}}})},
+            {"connections", json::array({pin_port_net("nd", "Coss", "1", "d"),
+                                         pin_port_net("ns", "Coss", "2", "s")})}};
+}
+
+// C = 4 nF at 0 V falling linearly to 2 nF at 10 V, then 2 nF flat to 20 V.
+json pwl_cap_points() {
+    return json::array({{{"voltage", 0.0}, {"capacitance", 4e-9}},
+                        {{"voltage", 10.0}, {"capacitance", 2e-9}},
+                        {{"voltage", 20.0}, {"capacitance", 2e-9}}});
+}
+
+// The Q(v) expression of the LTspice card 'CCoss d s Q=<expr>' read back as numbers:
+// expr = a*(x-(v1)) + sum_j (c_j)*uramp(x-(d_j))*uramp(x-(d_j)). Throws if the text has another shape.
+struct ChargeSum {
+    double a = 0.0, v1 = 0.0;
+    std::vector<std::pair<double, double>> terms;   // (c_j, d_j)
+    double q(double v) const {
+        double s = a * (v - v1);
+        for (const auto& [c, d] : terms) { const double u = std::max(v - d, 0.0); s += c * u * u; }
+        return s;
+    }
+    double cap(double v) const {   // dQ/dv, analytic
+        double s = a;
+        for (const auto& [c, d] : terms) s += 2.0 * c * std::max(v - d, 0.0);
+        return s;
+    }
+};
+ChargeSum parse_ltspice_charge(const std::string& deck) {
+    const std::string key = "CCoss d s Q=";
+    const size_t at = deck.find(key);
+    if (at == std::string::npos) throw std::runtime_error("no LTspice Coss card");
+    const std::string e = deck.substr(at + key.size(), deck.find('\n', at) - at - key.size());
+    static const std::regex head(R"(^([^*]+)\*\(x-\(([^)]+)\)\))");
+    static const std::regex term(R"(^\+\(([^)]+)\)\*uramp\(x-\(([^)]+)\)\)\*uramp\(x-\(([^)]+)\)\))");
+    std::smatch m;
+    ChargeSum out;
+    if (!std::regex_search(e, m, head)) throw std::runtime_error("unexpected head: " + e);
+    out.a = std::stod(m[1]);
+    out.v1 = std::stod(m[2]);
+    std::string rest = m.suffix();
+    while (!rest.empty()) {
+        if (!std::regex_search(rest, m, term) || m[2] != m[3]) throw std::runtime_error("unexpected term: " + rest);
+        out.terms.emplace_back(std::stod(m[1]), std::stod(m[2]));
+        rest = m.suffix();
+    }
+    return out;
+}
+
+// IPW60R024CFD7 Coss as SAS (8063c83, PIECEWISE_LINEAR_CAPACITANCE) lowers it from the TAS record: the measured
+// cossVsVds points unchanged, plus (v_min, C_first) below the curve (v_min = -(Vf + Rd*I_S) = -1.203751078 V).
+const std::vector<std::pair<double, double>> kIpwCoss = {
+    {-1.203751078, 1.216e-07}, {0.105, 1.216e-07}, {2.98, 7.942e-08}, {6.204, 5.368e-08}, {9.519, 3.878e-08},
+    {12.89, 3.011e-08}, {16.4, 2.496e-08}, {21.83, 2.101e-08}, {22.15, 3.01e-09}, {27.33, 1.603e-09},
+    {33.0, 9.271e-10}, {35.89, 7.35e-10}, {39.57, 5.76e-10}, {44.23, 4.549e-10}, {49.95, 3.71e-10},
+    {56.66, 3.164e-10}, {64.22, 2.807e-10}, {72.51, 2.559e-10}, {89.79, 2.25e-10}, {110.0, 2.056e-10},
+    {131.8, 1.915e-10}, {167.0, 1.76e-10}, {204.9, 1.642e-10}, {245.2, 1.553e-10}, {287.4, 1.489e-10},
+    {331.0, 1.446e-10}, {375.5, 1.422e-10}, {420.5, 1.413e-10}};
+
+} // namespace
+
+TEST_CASE("piecewiseLinearCapacitance: ngspice Norton realisation of the closed quadratic Q(v), LTspice Q=<expr in x>",
+          "[cias][plcap]") {
+    const json c = pwl_cap_circuit(pwl_cap_points());
+    const std::string ng = emit(c);
+    // Q(v) = C_1*(v - v_1) + sum_k (s_k - s_{k-1})/2 * uramp(v - v_k)^2: s = -2e-10 F/V on [0, 10], 0 on [10, 20]
+    // and 0 outside, so the coefficients are -1e-10 at 0 V, +1e-10 at 10 V and 0 at 20 V (no term). C_max = 4 nF:
+    // S = 2.5e8 V/C, R0 = tau*S/2 = 1.25e-6 ohm, S/R0 = 2e14, 1/R0 = 800000, Cq = 4 nF. q0 = Q(0) = 0.
+    const std::string q = "4e-09*(V(d,s)-(0))+(-1e-10)*uramp(V(d,s)-(0))*uramp(V(d,s)-(0))"
+                          "+(1e-10)*uramp(V(d,s)-(10))*uramp(V(d,s)-(10))";
+    CHECK_THAT(ng, ContainsSubstring(
+        "BCoss 0 q__Coss I=2e+14*((" + q + ")-(0))\n"
+        "Rb_Coss q__Coss 0 1.25e-06\n"
+        "Cq_Coss q__Coss qc__Coss 4e-09\n"
+        "Rqs_Coss qc__Coss 0 1.25e-06\n"
+        "GCoss d s qc__Coss 0 800000\n"));
+    CHECK(ng.find("ddt(") == std::string::npos);
+    CHECK(ng.find("pwl(") == std::string::npos);
+    // The range and what the expression does outside it are stated in the deck.
+    CHECK_THAT(ng, ContainsSubstring("in [0, 20] V; outside it the expression holds C at the end value "
+                                     "(4e-09 F below, 2e-09 F above)"));
+    const std::string lt = emit(c, CIAS::CircuitSimulator::Ltspice);
+    CHECK_THAT(lt, ContainsSubstring("CCoss d s Q=4e-09*(x-(0))+(-1e-10)*uramp(x-(0))*uramp(x-(0))"
+                                     "+(1e-10)*uramp(x-(10))*uramp(x-(10))\n"));
+    CHECK_THAT(lt, ContainsSubstring("in [0, 20] V"));
+}
+
+TEST_CASE("piecewiseLinearCapacitance: no voltage-source branch carries the charge current", "[cias][plcap]") {
+    // Same root cause as for piecewiseLinearCharge (2026-12-09 aborts): no V/E/F/H element, no B with V=.
+    const std::string ng = emit(pwl_cap_circuit(pwl_cap_points()));
+    std::istringstream in(ng);
+    std::string line;
+    int elementLines = 0;
+    while (std::getline(in, line)) {
+        if (line.empty() || line[0] == '*' || line[0] == '.') continue;
+        if (line.find("Coss") == std::string::npos) continue;
+        ++elementLines;
+        const char k = static_cast<char>(std::toupper(static_cast<unsigned char>(line[0])));
+        INFO(line);
+        CHECK(k != 'V');
+        CHECK(k != 'E');
+        CHECK(k != 'F');
+        CHECK(k != 'H');
+        if (k == 'B') CHECK(line.find(" V=") == std::string::npos);
+    }
+    CHECK(elementLines == 5);   // B, Rb, Cq, Rqs, G
+}
+
+TEST_CASE("piecewiseLinearCapacitance: the emitted Q(v) passes through every measured C and the trapezoid charge "
+          "(IPW60R024CFD7), and holds C at the end values outside the range", "[cias][plcap]") {
+    json pts = json::array();
+    for (const auto& [v, cap] : kIpwCoss) pts.push_back({{"voltage", v}, {"capacitance", cap}});
+    const ChargeSum s = parse_ltspice_charge(emit(pwl_cap_circuit(pts), CIAS::CircuitSimulator::Ltspice));
+    // At every breakpoint: C = the measured C (the expression's own dQ/dv), Q = the trapezoid of the measured C.
+    // The sum cancels (its largest C term at 420.5 V is ~1.6e5 times the C there), so this also guards the
+    // round-trip precision of the written coefficients: at 10 significant digits C is off by ~1e-5 relative.
+    double trap = 0.0, worstC = 0.0, worstQ = 0.0;
+    double qSpan = 0.0;
+    for (size_t k = 1; k < kIpwCoss.size(); ++k)
+        qSpan += (kIpwCoss[k].second + kIpwCoss[k - 1].second) / 2.0 * (kIpwCoss[k].first - kIpwCoss[k - 1].first);
+    for (size_t k = 0; k < kIpwCoss.size(); ++k) {
+        const auto& [v, cap] = kIpwCoss[k];
+        if (k > 0) trap += (cap + kIpwCoss[k - 1].second) / 2.0 * (v - kIpwCoss[k - 1].first);
+        worstC = std::max(worstC, std::abs(s.cap(v) / cap - 1.0));
+        worstQ = std::max(worstQ, std::abs(s.q(v) - trap) / qSpan);
+    }
+    INFO("max |C/C_meas - 1| = " << worstC << ", max |Q - trapezoid| / Q span = " << worstQ);
+    CHECK(worstC < 1e-9);
+    CHECK(worstQ < 1e-10);   // double rounding of the cancelling sum is ~1e-12 of the span
+    // Linear between breakpoints: at the middle of the 0.32 V cliff segment C is the mean of its ends.
+    CHECK(std::abs(s.cap((21.83 + 22.15) / 2.0) / ((2.101e-08 + 3.01e-09) / 2.0) - 1.0) < 1e-9);
+    // Outside the range (outside the model): C held at C_first below and at C_last above (D4).
+    CHECK(std::abs(s.cap(-5.0) / 1.216e-07 - 1.0) < 1e-12);
+    CHECK(std::abs(s.cap(600.0) / 1.413e-10 - 1.0) < 1e-6);
+}
+
+TEST_CASE("piecewiseLinearCapacitance: the charge reference is Q(0) inside the range, else 0 at the first point",
+          "[cias][plcap]") {
+    // 0 V inside the first segment: C = 1 nF at -2 V rising to 3 nF at 2 V (slope 0.5 nF/V):
+    // Q(0) - Q(-2) = 1e-9*2 + 0.5e-9*2^2/2 = 3e-9 C.
+    json mid = json::array({{{"voltage", -2.0}, {"capacitance", 1e-9}},
+                            {{"voltage", 2.0}, {"capacitance", 3e-9}},
+                            {{"voltage", 10.0}, {"capacitance", 3e-9}}});
+    CHECK_THAT(emit(pwl_cap_circuit(mid)), ContainsSubstring(")-(3e-09))\n"));
+    // 0 V below the range: q0 = Q(v_1) = 0. C_max = 7 nF -> Cq = 7 nF.
+    json pos = json::array({{{"voltage", 1.0}, {"capacitance", 7e-9}}, {{"voltage", 5.0}, {"capacitance", 3e-9}}});
+    const std::string ng = emit(pwl_cap_circuit(pos));
+    CHECK_THAT(ng, ContainsSubstring(")-(0))\n"));
+    CHECK_THAT(ng, ContainsSubstring("Cq_Coss q__Coss qc__Coss 7e-09\n"));
+}
+
+TEST_CASE("piecewiseLinearCapacitance: invalid atoms are refused with a reason enum", "[cias][plcap]") {
+    json noPts = pwl_cap_circuit(pwl_cap_points());
+    noPts["components"][0]["data"]["behavioral"].erase("points");
+    auto e1 = catch_error([&] { emit(noPts); });
+    CHECK(reason_of(e1) == CIAS::CiasConversionReason::MissingField);
+    CHECK(field_of(e1) == "behavioral.points");
+
+    auto e2 = catch_error([&] { emit(pwl_cap_circuit(json::array({{{"voltage", 0.0}, {"capacitance", 1e-9}}}))); });
+    CHECK(reason_of(e2) == CIAS::CiasConversionReason::InvalidValue);
+    CHECK(field_of(e2) == "behavioral.points");
+
+    json zeroC = pwl_cap_points();
+    zeroC[1]["capacitance"] = 0.0;
+    auto e3 = catch_error([&] { emit(pwl_cap_circuit(zeroC)); });
+    CHECK(reason_of(e3) == CIAS::CiasConversionReason::InvalidValue);
+    CHECK(field_of(e3) == "behavioral.points[1].capacitance");
+
+    json negC = pwl_cap_points();
+    negC[2]["capacitance"] = -1e-9;
+    auto e4 = catch_error([&] { emit(pwl_cap_circuit(negC), CIAS::CircuitSimulator::Ltspice); });
+    CHECK(reason_of(e4) == CIAS::CiasConversionReason::InvalidValue);
+    CHECK(field_of(e4) == "behavioral.points[2].capacitance");
+
+    json repeated = pwl_cap_points();
+    repeated[2]["voltage"] = 10.0;
+    auto e5 = catch_error([&] { emit(pwl_cap_circuit(repeated)); });
+    CHECK(reason_of(e5) == CIAS::CiasConversionReason::BreakpointsNotMonotonic);
+    CHECK(field_of(e5) == "behavioral.points[2].voltage");
+
+    json chargeKeys = json::array({{{"voltage", 0.0}, {"charge", 0.0}}, {{"voltage", 10.0}, {"charge", 1e-8}}});
+    auto e6 = catch_error([&] { emit(pwl_cap_circuit(chargeKeys)); });
+    CHECK(reason_of(e6) == CIAS::CiasConversionReason::InvalidValue);
+    CHECK(field_of(e6) == "behavioral.points[0]");
+
+    json str = pwl_cap_points();
+    str[0]["capacitance"] = "4n";
+    auto e7 = catch_error([&] { emit(pwl_cap_circuit(str)); });
+    CHECK(reason_of(e7) == CIAS::CiasConversionReason::InvalidValue);
+    CHECK(field_of(e7) == "behavioral.points[0]");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

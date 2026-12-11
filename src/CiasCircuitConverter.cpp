@@ -11,6 +11,8 @@
 #include <optional>
 #include <array>
 #include <regex>
+#include <charconv>
+#include <system_error>
 
 namespace CIAS {
 
@@ -380,6 +382,43 @@ std::string simulator_name(CircuitSimulator t) {
 std::string subst_sibling_currents(const std::string& expr) {
     static const std::regex re(R"(\bi\s*\(\s*([A-Za-z_]\w*)\s*\))");
     return std::regex_replace(expr, re, "I(V$1)");
+}
+
+// A number at full double precision: the shortest decimal that reads back as the same double (at most 17
+// significant digits, std::to_chars), for coefficients whose expression cancels: the piecewiseLinearCapacitance
+// sum (below) adds terms up to ~1e5 times the capacitance they leave.
+std::string num17(double v) {
+    std::array<char, 64> buf{};
+    const auto res = std::to_chars(buf.data(), buf.data() + buf.size(), v);
+    if (res.ec != std::errc())
+        throw std::logic_error("CiasCircuitConverter: std::to_chars failed on a finite double");
+    return std::string(buf.data(), res.ptr);
+}
+
+// The ngspice Norton realisation of a two-terminal charge element whose charge is Q(v), v = V(n1,n2), given by
+// the ngspice expression `charge` (piecewiseLinearCharge and piecewiseLinearCapacitance; the reasoning for every
+// card is in the piecewiseLinearCharge branch of emit_peas_cards):
+//   B<name>   0 q__<name> I=(S/R0)*(charge-q0)   Norton source; Rb_<name> q__<name> 0 R0: V(q__) = S*(Q(v)-q0)
+//   Cq_<name> q__<name> qc__<name> 1/S           the charge on a real capacitor: its current is dQ/dt
+//   Rqs_<name> qc__<name> 0 R0                   V(qc__)/R0 = that current, through a kPwlChargeTau lag
+//   G<name>   n1 n2 qc__<name> 0 1/R0            drives it n1 -> n2
+// S = 1/cMax (cMax = the element's largest capacitance, > 0), R0 = tau*S/2, so (Rb + Rqs)*Cq = tau.
+void emit_norton_charge(std::ostream& body, const std::string& name, const std::string& n1, const std::string& n2,
+                        const std::string& charge, double cMax, double q0) {
+    const double scale = 1.0 / cMax;   // V per C
+    const double r0 = kPwlChargeTau * scale / 2.0;   // Rb = Rs = r0, so (Rb + Rs) * Cq = tau
+    const std::string n_q = "q__" + name;
+    const std::string n_qc = "qc__" + name;
+    body << "* " << name << ": charge held by Cq_" << name << " = 1/S, S = " << num(scale)
+         << " V/C (1/the largest C), q0 = " << num(q0) << " C; B" << name << " and Rb_"
+         << name << " (Norton) drive V(" << n_q << ") = S*(Q(v)-q0); the terminal current is V("
+         << n_qc << ")/Rqs_" << name << " = dQ/dt through a " << num(kPwlChargeTau)
+         << " s lag; G" << name << " carries it\n";
+    body << "B" << name << " 0 " << n_q << " I=" << num(scale / r0) << "*(" << charge << "-(" << num(q0) << "))\n";
+    body << "Rb_" << name << " " << n_q << " 0 " << num(r0) << "\n";
+    body << "Cq_" << name << " " << n_q << " " << n_qc << " " << num(1.0 / scale) << "\n";
+    body << "Rqs_" << name << " " << n_qc << " 0 " << num(r0) << "\n";
+    body << "G" << name << " " << n1 << " " << n2 << " " << n_qc << " 0 " << num(1.0 / r0) << "\n";
 }
 
 } // namespace
@@ -1692,8 +1731,6 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                     double cMax = 0.0;   // the largest segment capacitance; > 0 because the charge rises somewhere
                     for (size_t k = 1; k < vq.size(); ++k)
                         cMax = std::max(cMax, (vq[k].second - vq[k - 1].second) / (vq[k].first - vq[k - 1].first));
-                    const double scale = 1.0 / cMax;   // V per C
-                    const double r0 = kPwlChargeTau * scale / 2.0;   // Rb = Rs = r0, so (Rb + Rs) * Cq = tau
                     double q0 = vq.front().second;
                     if (vq.front().first <= 0.0 && 0.0 <= vq.back().first) {
                         for (size_t k = 1; k < vq.size(); ++k) {
@@ -1705,19 +1742,110 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                             }
                         }
                     }
-                    const std::string n_q = "q__" + c.name;
-                    const std::string n_qc = "qc__" + c.name;
-                    body << "* " << c.name << ": charge held by Cq_" << c.name << " = 1/S, S = " << num(scale)
-                         << " V/C (1/the largest segment C), q0 = " << num(q0) << " C; B" << c.name << " and Rb_"
-                         << c.name << " (Norton) drive V(" << n_q << ") = S*(Q(v)-q0); the terminal current is V("
-                         << n_qc << ")/Rqs_" << c.name << " = dQ/dt through a " << num(kPwlChargeTau)
-                         << " s lag; G" << c.name << " carries it\n";
-                    body << "B" << c.name << " 0 " << n_q << " I=" << num(scale / r0) << "*(pwl(V(" << n1 << "," << n2
-                         << ")" << table << ")-(" << num(q0) << "))\n";
-                    body << "Rb_" << c.name << " " << n_q << " 0 " << num(r0) << "\n";
-                    body << "Cq_" << c.name << " " << n_q << " " << n_qc << " " << num(1.0 / scale) << "\n";
-                    body << "Rqs_" << c.name << " " << n_qc << " 0 " << num(r0) << "\n";
-                    body << "G" << c.name << " " << n1 << " " << n2 << " " << n_qc << " 0 " << num(1.0 / r0) << "\n";
+                    emit_norton_charge(body, c.name, n1, n2, "pwl(V(" + n1 + "," + n2 + ")" + table + ")", cMax, q0);
+                }
+            }
+            else if (nature == "piecewiseLinearCapacitance") {
+                // PEAS piecewiseLinearCapacitance (continuous Coss; Alf's decisions of 2026-12-08 evening and
+                // 2026-12-10): a two-terminal capacitor whose C(v), v = V(1) - V(2), is given at breakpoints
+                // (v_k, C_k) and is linear between them, so C passes through every breakpoint and Q(v) is quadratic
+                // on each segment. Used for a MOSFET's Coss lowered from SAS curves.cossVsVds (the measured points).
+                //   Q(v) = C_1*(v - v_1) + sum_{k=1..n} (s_k - s_{k-1})/2 * uramp(v - v_k)^2,
+                //   s_k = (C_{k+1} - C_k)/(v_{k+1} - v_k) the slope of C on segment k, s_0 = 0, and s_n = 0: the
+                //   sum is closed, so above v_n the slopes cancel and C holds at C_n (decision D4, 2026-12-10);
+                //   below v_1 every uramp is 0 and C holds at C_1. Q(v_1) = 0, and the charge difference between
+                //   two breakpoints is the trapezoid of their capacitances, as the atom states.
+                //   ngspice: the Norton realisation of piecewiseLinearCharge (emit_norton_charge, every reason
+                //   given in that branch) with this Q(v) in place of pwl(); S = 1/C_max, C_max = the largest
+                //   breakpoint capacitance (C is linear between breakpoints, so it is the largest C anywhere in
+                //   the range); q0 = Q(0) when 0 V is inside the range, otherwise Q(v_1) = 0.
+                //   LTspice: C<name> n1 n2 Q=<the same expression in x>. Checked against the LTspice
+                //   documentation only (C with Q= takes an expression in x; uramp() is a behavioral function);
+                //   never run in LTspice here.
+                //   Each square is written uramp(..)*uramp(..), not ^2, so the derivative is the product rule
+                //   with no power function at 0. Coefficients and breakpoints are written round-trip exact
+                //   (num17: the shortest decimal that reads back as the same double, at most 17 significant
+                //   digits): the sum cancels (at the last breakpoint of IPW60R024CFD7 its largest C term is
+                //   ~1.6e5 times the C it leaves), so 10 digits would leave ~1e-5 relative in C.
+                // Outside [v_1, v_n] the atom is undefined; the deck states the range and what the expression
+                // does there (C held at the end value). The atom's consumer checks: voltages strictly ascending
+                // (BreakpointsNotMonotonic), every capacitance finite and > 0 (InvalidValue).
+                check_pins(c.name, "behavioral piecewiseLinearCapacitance", {"1", "2"});
+                if (!beh.contains("points"))
+                    throw CiasConversionError(CiasConversionReason::MissingField, "behavioral.points",
+                        "CiasCircuitConverter: piecewiseLinearCapacitance '" + c.name + "' has no points");
+                const json& pts = beh.at("points");
+                if (!pts.is_array() || pts.size() < 2)
+                    throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.points",
+                        "CiasCircuitConverter: piecewiseLinearCapacitance '" + c.name +
+                        "' points must be an array of at least two breakpoints");
+                std::vector<std::pair<double, double>> vc;
+                for (size_t k = 0; k < pts.size(); ++k) {
+                    const std::string at = "behavioral.points[" + std::to_string(k) + "]";
+                    const json& p = pts[k];
+                    if (!p.is_object() || !p.contains("voltage") || !p.contains("capacitance")
+                        || !p.at("voltage").is_number() || !p.at("capacitance").is_number())
+                        throw CiasConversionError(CiasConversionReason::InvalidValue, at,
+                            "CiasCircuitConverter: piecewiseLinearCapacitance '" + c.name + "' breakpoint " +
+                            std::to_string(k) + " is not a {voltage, capacitance} pair of numbers");
+                    const double v = p.at("voltage").get<double>(), cap = p.at("capacitance").get<double>();
+                    if (!std::isfinite(v) || !std::isfinite(cap))
+                        throw CiasConversionError(CiasConversionReason::InvalidValue, at,
+                            "CiasCircuitConverter: piecewiseLinearCapacitance '" + c.name + "' breakpoint " +
+                            std::to_string(k) + " is not finite");
+                    if (!(cap > 0.0))
+                        throw CiasConversionError(CiasConversionReason::InvalidValue, at + ".capacitance",
+                            "CiasCircuitConverter: piecewiseLinearCapacitance '" + c.name + "' capacitance " +
+                            num(cap) + " F at breakpoint " + std::to_string(k) + " is not > 0");
+                    if (k > 0 && !(v > vc.back().first))
+                        throw CiasConversionError(CiasConversionReason::BreakpointsNotMonotonic, at + ".voltage",
+                            "CiasCircuitConverter: piecewiseLinearCapacitance '" + c.name + "' voltages are not "
+                            "strictly ascending at breakpoint " + std::to_string(k) + " (" + num(vc.back().first) +
+                            " then " + num(v) + " V)");
+                    vc.emplace_back(v, cap);
+                }
+                const std::string n1 = node_of(c.name, "1");
+                const std::string n2 = node_of(c.name, "2");
+                const std::string x = dialect == SpiceDialect::Ltspice ? std::string("x") : "V(" + n1 + "," + n2 + ")";
+                // slope[k] = s_k for k = 0..n (s_0 = 0 before the first breakpoint, s_n = 0 after the last).
+                const size_t n = vc.size();
+                std::vector<double> slope(n + 1, 0.0);
+                for (size_t k = 1; k < n; ++k)
+                    slope[k] = (vc[k].second - vc[k - 1].second) / (vc[k].first - vc[k - 1].first);
+                std::string q = num17(vc[0].second) + "*(" + x + "-(" + num17(vc[0].first) + "))";
+                for (size_t k = 0; k < n; ++k) {
+                    const double coef = (slope[k + 1] - slope[k]) / 2.0;
+                    if (coef == 0.0) continue;   // C's slope does not change at this breakpoint: the term is 0
+                    const std::string u = "uramp(" + x + "-(" + num17(vc[k].first) + "))";
+                    q += "+(" + num17(coef) + ")*" + u + "*" + u;
+                }
+                body << "* piecewiseLinearCapacitance " << c.name << ": C(v) is defined only for V(" << n1 << ","
+                     << n2 << ") in [" << num(vc.front().first) << ", " << num(vc.back().first) << "] V; outside it "
+                     << "the expression holds C at the end value (" << num(vc.front().second) << " F below, "
+                     << num(vc.back().second) << " F above), which is outside the model: check the result stays "
+                        "inside the range\n";
+                if (dialect == SpiceDialect::Ltspice) {
+                    body << "C" << c.name << " " << n1 << " " << n2 << " Q=" << q << "\n";
+                } else {
+                    double cMax = 0.0;
+                    for (const auto& [v, cap] : vc) cMax = std::max(cMax, cap);   // > 0: every C is > 0
+                    // q0 = Q(0) from the segment's own quadratic (the same Q as the expression, without its
+                    // cancellation), when 0 V is inside the range; else Q(v_1) = 0.
+                    double q0 = 0.0;
+                    if (vc.front().first <= 0.0 && 0.0 <= vc.back().first) {
+                        double qk = 0.0;   // Q at the left breakpoint of segment k
+                        for (size_t k = 1; k < n; ++k) {
+                            const auto& [va, ca] = vc[k - 1];
+                            const auto& [vb, cb] = vc[k];
+                            if (vb >= 0.0) {
+                                const double t = 0.0 - va;
+                                q0 = qk + ca * t + slope[k] * t * t / 2.0;
+                                break;
+                            }
+                            qk += (ca + cb) / 2.0 * (vb - va);
+                        }
+                    }
+                    emit_norton_charge(body, c.name, n1, n2, "(" + q + ")", cMax, q0);
                 }
             }
             else if (nature == "piecewiseLinearDiode") {
@@ -2151,7 +2279,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 throw CiasConversionError(CiasConversionReason::UnknownNature, "behavioral.nature",
                     "CiasCircuitConverter: behavioral component '" + c.name +
                     "' has unknown nature '" + nature +
-                    "' — expected flux/charge/piecewiseLinearCharge/piecewiseLinearDiode/chan/controlled/source/switch/frequencyResponse/"
+                    "' — expected flux/charge/piecewiseLinearCharge/piecewiseLinearCapacitance/piecewiseLinearDiode/chan/controlled/source/switch/frequencyResponse/"
                     "coupledInductors");
             }
         }
