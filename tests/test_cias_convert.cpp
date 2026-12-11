@@ -1789,6 +1789,41 @@ TEST_CASE("diode modelParams {is, n, rs} is the forward card; C_j, TT and BV sti
                ContainsSubstring("D(IS=1e-09 N=1.5 RS=0 CJO="));
 }
 
+// ═══ Ruling 25 (Alf 2026-12-10): the TVS breakdown card SAS states as modelParams {bv, ibv} ═══
+TEST_CASE("diode modelParams {bv, ibv} is the breakdown card on every forward branch", "[cias][diodecard][tvs]") {
+    // The atom SAS builds for a TVS (values: a test input of the right magnitudes).
+    auto atom = [](json elec, json mp) {
+        return json{{"semiconductor", {{"diode", {{"manufacturerInfo", {{"name", "Vendor"},
+                      {"datasheetInfo", {{"electrical", elec}, {"modelParams", mp}}}}}}}}}};
+    };
+    const json bvBlock = {{"breakdownVoltage", {{"minimum", 83.3}, {"maximum", 92.1}}}, {"standoffVoltage", 75.0}};
+    const json card = {{"bv", 87.7}, {"ibv", 0.001}};
+    // No forward point: the ideal forward law, now carrying the breakdown (this branch emitted no BV at all).
+    CHECK_THAT(emit(one_diode_circuit(atom(bvBlock, card))),
+               ContainsSubstring(".model D_D1 D(IS=1e-14 N=1 RS=1e-6 BV=87.7 IBV=0.001)"));
+    // A stated forward point: the single-point card; modelParams' BV/IBV replace the BV read from electrical.
+    json withVf = bvBlock;
+    withVf["forwardVoltage"] = 3.5;
+    withVf["forwardVoltageAt"] = 35.0;
+    withVf["junctionCapacitance"] = 1e-10;
+    const std::string net = emit(one_diode_circuit(atom(withVf, card)));
+    CHECK_THAT(net, ContainsSubstring(" BV=87.7 IBV=0.001)"));
+    CHECK(net.find(" BV=", net.find(" BV=") + 1) == std::string::npos);   // one BV on the card
+    CHECK(std::abs(card_param(net, "CJO") / 1e-10 - 1.0) < 1e-8);
+    // With a fitted forward card too.
+    CHECK_THAT(emit(one_diode_circuit(atom(bvBlock, {{"is", 1e-9}, {"n", 1.5}, {"rs", 0.01}, {"bv", 87.7},
+                                                     {"ibv", 0.001}}))),
+               ContainsSubstring("D(IS=1e-09 N=1.5 RS=0.01 BV=87.7 IBV=0.001)"));
+    // bv and ibv come together, positive and finite.
+    const auto half = catch_error([&] { emit(one_diode_circuit(atom(bvBlock, {{"bv", 87.7}}))); });
+    CHECK(reason_of(half) == CIAS::CiasConversionReason::MissingField);
+    CHECK(field_of(half) == std::optional<std::string>("manufacturerInfo.datasheetInfo.modelParams.ibv"));
+    CHECK(reason_of(catch_error([&] { emit(one_diode_circuit(atom(bvBlock, {{"bv", 87.7}, {"ibv", 0.0}}))); }))
+          == CIAS::CiasConversionReason::InvalidValue);
+    CHECK(reason_of(catch_error([&] { emit(one_diode_circuit(atom(bvBlock, {{"bv", "87.7"}, {"ibv", 1e-3}}))); }))
+          == CIAS::CiasConversionReason::InvalidValue);
+}
+
 // A single-point card needs the current its forward voltage was measured at: no assumed 1 A stands in for it.
 TEST_CASE("diode single-point card: forwardVoltage without forwardVoltageAt is refused (MissingField)",
           "[cias][diodecard]") {

@@ -707,6 +707,33 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                             && mi.at("datasheetInfo").contains("modelParams"))
                             mp = &mi.at("datasheetInfo").at("modelParams");
                     }
+                    // The breakdown card stated by the atom (SAS lowers a TVS to the SPICE breakdown-diode model, ruling
+                    // 25, Alf 2026-12-10): datasheetInfo.modelParams {bv, ibv}, both or neither, BV the breakdown
+                    // voltage at the current IBV. It replaces the BV read from electrical below, on every card.
+                    std::string breakdown;
+                    if (mp && (mp->contains("bv") || mp->contains("ibv"))) {
+                        double p[2];
+                        const char* keys[2] = {"bv", "ibv"};
+                        for (int k = 0; k < 2; ++k) {
+                            const std::string f = std::string("manufacturerInfo.datasheetInfo.modelParams.") + keys[k];
+                            if (!mp->contains(keys[k]))
+                                throw CiasConversionError(CiasConversionReason::MissingField, f,
+                                    "CiasCircuitConverter: diode '" + c.name + "' states a breakdown in modelParams "
+                                    "without " + keys[k] + " (bv and ibv come together)");
+                            const json& x = mp->at(keys[k]);
+                            if (!x.is_number() || !std::isfinite(x.get<double>()) || !(x.get<double>() > 0.0))
+                                throw CiasConversionError(CiasConversionReason::InvalidValue, f,
+                                    "CiasCircuitConverter: diode '" + c.name + "' modelParams." + keys[k] +
+                                    " must be a positive finite number: " + x.dump());
+                            p[k] = x.get<double>();
+                        }
+                        breakdown = " BV=" + num(p[0]) + " IBV=" + num(p[1]);
+                    }
+                    auto electricalBreakdown = [&](std::ostringstream& m) {
+                        if (!breakdown.empty())                        m << breakdown;
+                        else if (auto bv = optnum("breakdownVoltage")) m << " BV="  << num(*bv);
+                        else if (auto rv = optnum("reverseVoltage"))   m << " BV="  << num(*rv);
+                    };
                     std::optional<std::array<double, 3>> card;   // IS, N, RS
                     if (mp && (mp->contains("is") || mp->contains("n") || mp->contains("rs"))) {
                         std::array<double, 3> p{};
@@ -736,8 +763,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                         m << ".model " << model << " D(IS=" << num((*card)[0]) << " N=" << num((*card)[1])
                           << " RS=" << num((*card)[2]) << cjParams;
                         if (auto trr = optnum("reverseRecoveryTime"))  m << " TT="  << num(*trr);
-                        if (auto bv  = optnum("breakdownVoltage"))     m << " BV="  << num(*bv);
-                        else if (auto rv = optnum("reverseVoltage"))   m << " BV="  << num(*rv);
+                        electricalBreakdown(m);
                         m << ")";
                         body << m.str() << "\n";
                     } else if (auto vf = optnum("forwardVoltage")) {
@@ -760,12 +786,11 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                         std::ostringstream m;
                         m << ".model " << model << " D(IS=" << num(isat) << " N=1 RS=1e-6" << cjParams;
                         if (auto trr = optnum("reverseRecoveryTime"))  m << " TT="  << num(*trr);
-                        if (auto bv  = optnum("breakdownVoltage"))     m << " BV="  << num(*bv);
-                        else if (auto rv = optnum("reverseVoltage"))   m << " BV="  << num(*rv);
+                        electricalBreakdown(m);
                         m << ")";
                         body << m.str() << "\n";
                     } else {
-                        body << ".model " << model << " D(IS=1e-14 N=1 RS=1e-6" << cjParams << ")\n";
+                        body << ".model " << model << " D(IS=1e-14 N=1 RS=1e-6" << cjParams << breakdown << ")\n";
                     }
                 } else if (devKey == "bjt") {
                     check_pins(c.name, "bjt", {"collector", "base", "emitter"});
