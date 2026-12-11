@@ -32,8 +32,11 @@ enum class CiasConversionReason {
     UnresolvedReference,      // a URI-form component not yet resolved to an inline PEAS document
     NetAtTwoPorts,            // one net exposed at two brick ports
     UnsupportedSimulator,     // a target simulator with no emitter (NL5, Simba, Plecs)
-    BreakpointsNotMonotonic   // a breakpoint table whose abscissa is not strictly ascending or whose
+    BreakpointsNotMonotonic,  // a breakpoint table whose abscissa is not strictly ascending or whose
                               // ordinate breaks its stated monotonicity (piecewiseLinearCharge)
+    VariableRangeNotStated    // an expression-defined charge/flux nature emitted for ngspice whose record
+                              // states no behavioral.variableRange (PEAS-RFC 0008): its implicit
+                              // realization is scaled by the expression's maximum slope over that range
 };
 
 class CiasConversionError : public std::runtime_error {

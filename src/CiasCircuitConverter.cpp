@@ -13,6 +13,8 @@
 #include <regex>
 #include <charconv>
 #include <system_error>
+#include <cctype>
+#include <string>
 
 namespace CIAS {
 
@@ -419,6 +421,316 @@ void emit_norton_charge(std::ostream& body, const std::string& name, const std::
     body << "Cq_" << name << " " << n_q << " " << n_qc << " " << num(1.0 / scale) << "\n";
     body << "Rqs_" << name << " " << n_qc << " 0 " << num(r0) << "\n";
     body << "G" << name << " " << n1 << " " << n2 << " " << n_qc << " 0 " << num(1.0 / r0) << "\n";
+}
+
+// Numeric evaluation of a PEAS flux/charge expression (the form the atom states: own 'i', own 'v',
+// sibling 'i(<designator>)', numbers with SPICE scale suffixes, the ngspice B-source operators and
+// functions). It is used ONLY to size the scaled auxiliary node of the implicit realization (S and the
+// reference value at the origin, see the flux/charge branch); the deck carries the expression itself,
+// so a function this evaluator lacks is a typed refusal, never a guessed value.
+//
+// Every variable (own i, own v and every sibling current) is set to the same probe value `x`.
+class NatureExpression {
+public:
+    NatureExpression(std::string expr, std::string component)
+        : s_(std::move(expr)), component_(std::move(component)) {}
+
+    double at(double x) {
+        x_ = x;
+        p_ = 0;
+        const double r = ternary();
+        skip();
+        if (p_ != s_.size())
+            fail("unexpected '" + s_.substr(p_, 1) + "' at offset " + std::to_string(p_));
+        return r;
+    }
+
+private:
+    std::string s_, component_;
+    size_t p_ = 0;
+    double x_ = 0.0;
+
+    [[noreturn]] void fail(const std::string& why) const {
+        throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.expression",
+            "CiasCircuitConverter: behavioral '" + component_ + "' expression '" + s_ +
+            "' cannot be evaluated to size its implicit realization: " + why);
+    }
+    void skip() { while (p_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[p_]))) ++p_; }
+    bool eat(const char* tok) {
+        skip();
+        const size_t n = std::char_traits<char>::length(tok);
+        if (s_.compare(p_, n, tok) == 0) { p_ += n; return true; }
+        return false;
+    }
+    void expect(const char* tok) { if (!eat(tok)) fail(std::string("expected '") + tok + "'"); }
+
+    double ternary() {
+        const double c = lor();
+        if (eat("?")) {
+            const double a = ternary();
+            expect(":");
+            const double b = ternary();
+            return c != 0.0 ? a : b;
+        }
+        return c;
+    }
+    double lor() { double a = land(); while (eat("||")) { const double b = land(); a = (a != 0.0 || b != 0.0); } return a; }
+    double land() { double a = cmp(); while (eat("&&")) { const double b = cmp(); a = (a != 0.0 && b != 0.0); } return a; }
+    double cmp() {
+        const double a = add();
+        if (eat("<=")) return a <= add();
+        if (eat(">=")) return a >= add();
+        if (eat("==")) return a == add();
+        if (eat("!=")) return a != add();
+        if (eat("<")) return a < add();
+        if (eat(">")) return a > add();
+        return a;
+    }
+    double add() {
+        double a = mul();
+        for (;;) {
+            if (eat("+")) a += mul();
+            else if (eat("-")) a -= mul();
+            else return a;
+        }
+    }
+    double mul() {
+        double a = unary();
+        for (;;) {
+            skip();
+            if (s_.compare(p_, 2, "**") == 0) return a;   // power binds tighter: handled in power()
+            if (eat("*")) a *= unary();
+            else if (eat("/")) a /= unary();
+            else return a;
+        }
+    }
+    double unary() {
+        if (eat("-")) return -unary();
+        if (eat("+")) return unary();
+        if (eat("!")) return unary() == 0.0 ? 1.0 : 0.0;
+        return power();
+    }
+    double power() {
+        const double b = primary();
+        if (eat("**") || eat("^")) return std::pow(b, unary());   // right-associative
+        return b;
+    }
+    double number() {
+        const size_t start = p_;
+        while (p_ < s_.size() && (std::isdigit(static_cast<unsigned char>(s_[p_])) || s_[p_] == '.')) ++p_;
+        if (p_ < s_.size() && (s_[p_] == 'e' || s_[p_] == 'E')) {
+            size_t q = p_ + 1;
+            if (q < s_.size() && (s_[q] == '+' || s_[q] == '-')) ++q;
+            if (q < s_.size() && std::isdigit(static_cast<unsigned char>(s_[q]))) {
+                p_ = q;
+                while (p_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[p_]))) ++p_;
+            }
+        }
+        double v = 0.0;
+        try { v = std::stod(s_.substr(start, p_ - start)); }
+        catch (const std::exception&) { fail("malformed number at offset " + std::to_string(start)); }
+        // SPICE scale suffix (case-insensitive), then any unit letters, which SPICE ignores.
+        size_t q = p_;
+        while (q < s_.size() && std::isalpha(static_cast<unsigned char>(s_[q]))) ++q;
+        std::string suf = s_.substr(p_, q - p_);
+        for (auto& ch : suf) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        p_ = q;
+        if (suf.empty()) return v;
+        if (suf.rfind("meg", 0) == 0) return v * 1e6;
+        if (suf.rfind("mil", 0) == 0) return v * 25.4e-6;
+        switch (suf[0]) {
+            case 't': return v * 1e12;
+            case 'g': return v * 1e9;
+            case 'k': return v * 1e3;
+            case 'm': return v * 1e-3;
+            case 'u': return v * 1e-6;
+            case 'n': return v * 1e-9;
+            case 'p': return v * 1e-12;
+            case 'f': return v * 1e-15;
+            default: fail("unknown scale suffix '" + suf + "'");
+        }
+    }
+    std::vector<double> args() {
+        std::vector<double> a;
+        if (eat(")")) return a;
+        a.push_back(ternary());
+        while (eat(",")) a.push_back(ternary());
+        expect(")");
+        return a;
+    }
+    double primary() {
+        skip();
+        if (p_ >= s_.size()) fail("unexpected end");
+        const char ch = s_[p_];
+        if (std::isdigit(static_cast<unsigned char>(ch)) || ch == '.') return number();
+        if (eat("(")) { const double v = ternary(); expect(")"); return v; }
+        if (!(std::isalpha(static_cast<unsigned char>(ch)) || ch == '_'))
+            fail("unexpected '" + std::string(1, ch) + "' at offset " + std::to_string(p_));
+        const size_t start = p_;
+        while (p_ < s_.size() && (std::isalnum(static_cast<unsigned char>(s_[p_])) || s_[p_] == '_')) ++p_;
+        std::string id = s_.substr(start, p_ - start);
+        for (auto& c2 : id) c2 = static_cast<char>(std::tolower(static_cast<unsigned char>(c2)));
+        skip();
+        const bool call = p_ < s_.size() && s_[p_] == '(';
+        if (!call) {
+            if (id == "i" || id == "v") return x_;   // own port current / own branch voltage
+            fail("unknown identifier '" + id + "'");
+        }
+        if (id == "i") {   // sibling current i(<designator>)
+            ++p_;
+            skip();
+            while (p_ < s_.size() && (std::isalnum(static_cast<unsigned char>(s_[p_])) || s_[p_] == '_')) ++p_;
+            expect(")");
+            return x_;
+        }
+        ++p_;
+        const std::vector<double> a = args();
+        auto need = [&](size_t n) {
+            if (a.size() != n)
+                fail("function '" + id + "' takes " + std::to_string(n) + " argument(s), got " + std::to_string(a.size()));
+        };
+        static const std::map<std::string, double (*)(double)> unary_fns = {
+            {"abs", [](double t) { return std::fabs(t); }},  {"sqrt", [](double t) { return std::sqrt(t); }},
+            {"exp", [](double t) { return std::exp(t); }},   {"ln", [](double t) { return std::log(t); }},
+            {"log", [](double t) { return std::log(t); }},   {"log10", [](double t) { return std::log10(t); }},
+            {"sin", [](double t) { return std::sin(t); }},   {"cos", [](double t) { return std::cos(t); }},
+            {"tan", [](double t) { return std::tan(t); }},   {"asin", [](double t) { return std::asin(t); }},
+            {"acos", [](double t) { return std::acos(t); }}, {"atan", [](double t) { return std::atan(t); }},
+            {"sinh", [](double t) { return std::sinh(t); }}, {"cosh", [](double t) { return std::cosh(t); }},
+            {"tanh", [](double t) { return std::tanh(t); }}, {"asinh", [](double t) { return std::asinh(t); }},
+            {"acosh", [](double t) { return std::acosh(t); }}, {"atanh", [](double t) { return std::atanh(t); }},
+            {"floor", [](double t) { return std::floor(t); }}, {"ceil", [](double t) { return std::ceil(t); }},
+            {"sgn", [](double t) { return t > 0.0 ? 1.0 : (t < 0.0 ? -1.0 : 0.0); }},
+            {"u", [](double t) { return t > 0.0 ? 1.0 : 0.0; }},
+            {"uramp", [](double t) { return t > 0.0 ? t : 0.0; }},
+        };
+        if (auto it = unary_fns.find(id); it != unary_fns.end()) { need(1); return it->second(a[0]); }
+        if (id == "pow") { need(2); return std::pow(a[0], a[1]); }
+        if (id == "pwr") { need(2); return (a[0] < 0.0 ? -1.0 : 1.0) * std::pow(std::fabs(a[0]), a[1]); }
+        if (id == "min") { need(2); return std::min(a[0], a[1]); }
+        if (id == "max") { need(2); return std::max(a[0], a[1]); }
+        fail("function '" + id + "' is not supported");
+    }
+};
+
+// Largest |slope| of a sampled function on [lo, hi]: the largest chord slope over kSlopeSegments equal
+// segments, then the steepest segment (with its two neighbours) re-sampled kSlopeRefine times, each pass
+// 16 sub-segments over the current window, so a narrow peak of the derivative is resolved to a window of
+// (hi - lo) / kSlopeSegments * (3/16)^kSlopeRefine = 2.3e-7 of the range. No finer: a chord over a window
+// w carries a rounding error of about eps*|f|/(w*slope), which at 2.3e-7 of the range stays near 1e-9
+// relative (8 passes, 6.5e-10 of the range, put 4e-8 on a linear 1 nF). `f` must be finite at every
+// sample; the caller checks that through `onNonFinite`.
+constexpr int kSlopeSegments = 1024;
+constexpr int kSlopeRefine = 5;
+
+template <class F, class Bad>
+double max_abs_slope(F&& f, double lo, double hi, Bad&& onNonFinite) {
+    auto sample = [&](double x) {
+        const double y = f(x);
+        if (!std::isfinite(y)) onNonFinite(x, y);
+        return y;
+    };
+    double best = 0.0, bestA = lo, bestB = hi;
+    double xa = lo, ya = sample(lo);
+    for (int k = 1; k <= kSlopeSegments; ++k) {
+        const double xb = lo + (hi - lo) * static_cast<double>(k) / kSlopeSegments;
+        const double yb = sample(xb);
+        const double s = std::fabs(yb - ya) / (xb - xa);
+        if (s > best) { best = s; bestA = xa; bestB = xb; }
+        xa = xb; ya = yb;
+    }
+    for (int pass = 0; pass < kSlopeRefine; ++pass) {
+        const double w = bestB - bestA;
+        const double a = std::max(lo, bestA - w), b = std::min(hi, bestB + w);
+        double pa = a, qa = sample(a);
+        for (int k = 1; k <= 16; ++k) {
+            const double pb = a + (b - a) * static_cast<double>(k) / 16.0;
+            const double qb = sample(pb);
+            const double s = std::fabs(qb - qa) / (pb - pa);
+            if (s > best) { best = s; bestA = pa; bestB = pb; }
+            pa = pb; qa = qb;
+        }
+    }
+    return best;
+}
+
+// Scale and origin value of the implicit realization of a flux/charge expression f over the caller-stated
+// range [lo, hi] of its own variable. The aux node carries S*(f - f(0)) with S = 1/max|df/dx| on the range
+// (max_abs_slope; every variable of the expression, own i, own v and sibling currents, takes the same probe
+// value x), so the aux voltage moves no faster than the element's own variable (a linear element of value K
+// gets S = 1/K and the aux node carries its own voltage/current exactly). S only conditions the matrix and
+// sets the Norton resistances; the solution does not depend on it beyond the stated lag. A non-finite value
+// on the range, at 0, or a slope that is zero on the whole range is refused (InvalidValue).
+std::pair<double, double> nature_scale(const std::string& expr, const std::string& component,
+                                       const std::string& nature, double lo, double hi) {
+    NatureExpression f(expr, component);
+    auto refuse = [&](const std::string& why) {
+        throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.expression",
+            "CiasCircuitConverter: behavioral " + nature + " '" + component + "' expression '" + expr + "' " + why);
+    };
+    const double f0 = f.at(0.0);
+    if (!std::isfinite(f0)) refuse("is not finite at 0 (" + num(f0) + "): no reference for its implicit realization");
+    const double slope = max_abs_slope([&](double x) { return f.at(x); }, lo, hi, [&](double x, double y) {
+        refuse("is not finite at " + num(x) + " (" + num(y) + ") inside its stated range [" + num(lo) + ", " +
+               num(hi) + "]");
+    });
+    if (!(slope > 0.0) || !std::isfinite(slope))
+        refuse("has slope " + num(slope) + " on its stated range [" + num(lo) + ", " + num(hi) +
+               "]: no scale for its implicit realization");
+    return {1.0 / slope, f0};
+}
+
+// The ngspice realization of a state element (charge Q or flux linkage Psi) whose value is `state`, an
+// ngspice expression, between terminals n1 and n2. The state is held on a REAL capacitor, so the
+// transient method integrates it implicitly and the Jacobian carries its derivative (ngspice's ddt()
+// would be an explicit finite difference over previous accepted points with a zero parse-tree
+// derivative: ptfuncs.c PTddt, inpptree.c PTF_DDT). Norton form, the piecewiseLinearCharge realization
+// (see the long note there for why no voltage-source branch may carry the capacitor's current):
+//   B<name>        0 <aux> I=(S/R0)*((state)-(ref))   Norton source
+//   Rb_<name>      <aux> 0 R0                          open-circuit V(aux) = S*(state - ref)
+//   C<tag>_<name>  <aux> <auxc> 1/S                    its current is d(state)/dt (through the lag)
+//   R<tag>s_<name> <auxc> 0 R0                         V(auxc)/R0 = that current
+//   charge: G<name> n1 n2 <auxc> 0 1/R0                drives dQ/dt from n1 to n2 (a current)
+//   flux:   E<name> n1 n2 <auxc> 0 1/R0                puts dPsi/dt across n1..n2 (a voltage)
+// R0 = kPwlChargeTau*S/2, so (Rb + R<tag>s)*C<tag> = tau: the realized derivative is d(state)/dt
+// through a first-order lag tau, |error| <= tau*max|d2(state)/dt2|. Every unknown of the realization is a
+// node voltage except the flux E branch, whose current is the inductor current itself (a state, not a
+// C*dv/h current), so no Newton-checked branch current carries C/h. A shunt (.options cshunt / rshunt) on
+// <aux> is fed by the Norton source (error i_shunt*R0) and one on <auxc> sits in parallel with R0 (pole far
+// above the lag corner). The caller chooses S <= 1/max slope (C_max, L_max): then V(aux) never outruns the
+// element's own variable, which the Newton voltage tolerances then weigh like a node voltage.
+// A charge is emitted by emit_norton_charge (the piecewiseLinearCharge cards with Q = the state expression,
+// cMax = 1/S); a flux by the same cards with E in place of G.
+// R0 of the Norton realization for a scale S: (Rb + Rs)*Cq = 2*R0/S = kPwlChargeTau.
+double implicit_state_r0(double scale) { return kPwlChargeTau * scale / 2.0; }
+
+void emit_implicit_state(std::ostream& body, const std::string& name, const std::string& n1,
+                         const std::string& n2, const std::string& state, double scale, double ref, bool flux) {
+    if (!flux) {
+        // A charge is the piecewiseLinearCharge realization with Q(v) = the expression: one emitter for both.
+        emit_norton_charge(body, name, n1, n2, "(" + state + ")", 1.0 / scale, ref);
+        return;
+    }
+    const std::string aux = "psi__" + name;
+    const std::string auxc = "psic__" + name;
+    const double r0 = implicit_state_r0(scale);
+    body << "* " << name << ": flux linkage held by Cpsi_" << name << " = 1/S, S = " << num(scale)
+         << " A/Wb, psi0 = " << num(ref) << " Wb; B" << name << " and Rb_" << name << " (Norton) drive V("
+         << aux << ") = S*(Psi-psi0); V(" << auxc << ")/Rpsis_" << name << " = dPsi/dt through a "
+         << num(kPwlChargeTau) << " s lag; E" << name << " carries it\n";
+    body << "B" << name << " 0 " << aux << " I=" << num(scale / r0) << "*((" << state << ")-(" << num(ref) << "))\n";
+    body << "Rb_" << name << " " << aux << " 0 " << num(r0) << "\n";
+    body << "Cpsi_" << name << " " << aux << " " << auxc << " " << num(1.0 / scale) << "\n";
+    body << "Rpsis_" << name << " " << auxc << " 0 " << num(r0) << "\n";
+    body << "E" << name << " " << n1 << " " << n2 << " " << auxc << " 0 " << num(1.0 / r0) << "\n";
+}
+
+// The element's own terminal current (entering terminal 1) as an ngspice expression. Flux: E is a voltage
+// branch in the terminal path, so it is I(E<name>) (positive from n1 through E to n2). Charge: G drives
+// V(qc__<name>)/R0 = dQ/dt from n1 to n2, so it is that expression.
+std::string state_own_current(const std::string& name, bool flux, double scale) {
+    if (flux) return "I(E" + name + ")";
+    return "(" + num(1.0 / implicit_state_r0(scale)) + "*V(qc__" + name + "))";
 }
 
 } // namespace
@@ -1001,11 +1313,23 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                         body << "L" << c.name << " " << a << " " << nn
                              << " Flux=table(x, " << tbl.str() << ")\n";
                     } else {
-                        const std::string sense = "Vsense_" + c.name;
-                        const std::string n_int = a + "__" + c.name + "_L";
-                        body << sense << " " << a << " " << n_int << " DC 0\n";
-                        body << "B" << c.name << " " << n_int << " " << nn
-                             << " V=ddt(pwl(I(" << sense << "), " << tbl.str() << "))\n";
+                        // The flux linkage is held on a real capacitor through a scaled aux node in
+                        // Norton form (emit_implicit_state), not V=ddt(pwl(...)): ngspice's ddt() is an
+                        // explicit, lagged finite difference with no Jacobian entry. S = 1/L_max, L_max =
+                        // the largest segment slope dPsi/di of the table (the aux node then moves in
+                        // amperes no faster than the winding current; Cpsi = L_max); Psi(0) = 0 by
+                        // construction of the odd table.
+                        double lMax = 0.0;
+                        for (size_t k = 1; k < psi.size(); ++k)
+                            lMax = std::max(lMax, (psi[k].second - psi[k - 1].second) / (psi[k].first - psi[k - 1].first));
+                        if (!(lMax > 0.0) || !std::isfinite(lMax))
+                            throw CiasConversionError(CiasConversionReason::InvalidValue, "inductancePoints",
+                                "CiasCircuitConverter: magnetic '" + c.name + "' flux table has no positive "
+                                "finite segment inductance (largest " + num(lMax) + " H)");
+                        const double scale = 1.0 / lMax;   // A per Wb
+                        emit_implicit_state(body, c.name, a, nn,
+                                            "pwl(" + state_own_current(c.name, true, scale) + ", " + tbl.str() + ")",
+                                            scale, 0.0, true);
                     }
                 } else {
                     body << "L" << c.name << " " << a << " " << nn << " " << num(L) << "\n";
@@ -1586,20 +1910,37 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                     body << (nature == "flux" ? "L" : "C") << c.name << " " << n1 << " " << n2
                          << (nature == "flux" ? " Flux=" : " Q=") << lt_expr << "\n";
                 } else {
-                    // ngspice >=43: B-element with ddt() + series Vsense current sensor.
-                    // Sense node order is PORT-NODE FIRST (n1 -> internal): SPICE positive
-                    // current flows from the + node through the source, so I(sense) is the
-                    // current ENTERING terminal 1 — the same convention as the Chan branch
-                    // and LTspice's x. (Reversed order sign-flips i and turns an odd Psi(i)
-                    // into an energy-GENERATING inductor.)
-                    // Requires: .options method=gear (stiff ODE; avoids trapezoidal ringing)
-                    const std::string sense = "Vsense_" + c.name;
-                    const std::string n_int = n1 + "__" + c.name;
+                    // ngspice: the state held on a real capacitor through a scaled aux node in Norton
+                    // form (emit_implicit_state), with no series terminal sense: charge -> G drives
+                    // dQ/dt, flux -> E puts dPsi/dt across the terminals. Implicit, so stiff circuits
+                    // keep their timestep. (Until ABT #3481's follow-up this was B I=ddt(Q) /
+                    // V=ddt(Psi): ngspice's ddt() is an explicit, lagged finite difference with no
+                    // Jacobian entry.)
+                    // Own current i = the current ENTERING terminal 1 (state_own_current: I(E<name>)
+                    // for flux, V(qc__<name>)/R0 for charge) — the same convention as the Chan
+                    // branch and LTspice's x. (A reversed sign turns an odd Psi(i) into an
+                    // energy-GENERATING inductor.)
+                    // Scale S = 1/(the expression's maximum slope over the record's own stated
+                    // behavioral.variableRange, PEAS-RFC 0008) and reference f(0) (nature_scale). No
+                    // stated range: typed refusal (VariableRangeNotStated), never an assumed range or a
+                    // secant. minimum >= maximum, an expression that cannot be evaluated, or one with no
+                    // slope on the range: InvalidValue.
+                    if (!beh.contains("variableRange"))
+                        throw CiasConversionError(CiasConversionReason::VariableRangeNotStated, "behavioral.variableRange",
+                            "CiasCircuitConverter: behavioral " + nature + " '" + c.name + "' states no variableRange "
+                            "(the range of its " + (nature == "flux" ? "current i" : "voltage v") +
+                            "), needed to scale its ngspice realization by the expression's maximum slope");
+                    const json& range = beh.at("variableRange");
+                    const double lo = range.at("minimum").get<double>();
+                    const double hi = range.at("maximum").get<double>();
+                    if (!std::isfinite(lo) || !std::isfinite(hi) || !(lo < hi))
+                        throw CiasConversionError(CiasConversionReason::InvalidValue, "behavioral.variableRange",
+                            "CiasCircuitConverter: behavioral " + nature + " '" + c.name + "' variableRange [" +
+                            num(lo) + ", " + num(hi) + "] is not finite with minimum < maximum");
+                    const auto [scale, ref] = nature_scale(expr, c.name, nature, lo, hi);
                     const std::string subst = subst_own_vars(
-                        expr, "I(" + sense + ")", "V(" + n1 + "," + n2 + ")");
-                    body << sense << " " << n1 << " " << n_int << " DC 0\n";
-                    body << "B" << c.name << " " << n_int << " " << n2
-                         << (nature == "flux" ? " V=ddt(" : " I=ddt(") << subst << ")\n";
+                        expr, state_own_current(c.name, nature == "flux", scale), "V(" + n1 + "," + n2 + ")");
+                    emit_implicit_state(body, c.name, n1, n2, subst, scale, ref, nature == "flux");
                 }
             }
             else if (nature == "piecewiseLinearCharge") {

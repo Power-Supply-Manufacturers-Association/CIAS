@@ -317,17 +317,29 @@ TEST_CASE("a model-less mosfet states its on-resistance and gate threshold; no c
 }
 
 TEST_CASE("flux behavioral: ngspice sense is port-node-first (H4 sign regression)", "[cias]") {
-    json beh = {{"behavioral", {{"nature", "flux"}, {"expression", "0.001*atan(i)"}}},
+    json beh = {{"behavioral", {{"nature", "flux"}, {"expression", "0.001*atan(i)"},
+                                {"variableRange", {{"minimum", -10.0}, {"maximum", 10.0}}}}},
                 {"inputs", {{"designRequirements", json::object()}}}};
     json c = {{"name", "sat"},
               {"ports", json::array({{{"name", "a"}}, {{"name", "b"}}})},
               {"components", json::array({{{"name", "L1"}, {"data", beh}}})},
               {"connections", json::array({pin_port_net("na", "L1", "1", "a"),
                                            pin_port_net("nb", "L1", "2", "b")})}};
+    // The record states its current range; the largest slope of 0.001*atan(i) on [-10, 10] A is 1 mH at 0.
     const std::string net = emit(c);
-    // Sense from the port node INTO the internal node: I(Vsense) = current entering pin 1.
-    CHECK_THAT(net, ContainsSubstring("Vsense_L1 a a__L1 DC 0"));
-    CHECK_THAT(net, ContainsSubstring("V=ddt(0.001*atan(I(Vsense_L1)))"));
+    // The flux is held on a real capacitor (implicit), not V=ddt(...), in Norton form: S = 1/L_max = 1000 A/Wb,
+    // Psi(0) = 0, Cpsi = 1/S, R0 = tau*S/2 = 5e-12, S/R0 = 2/tau = 2e14, 1/R0 = 2e11; E puts dPsi/dt across
+    // a..b. The own current i is E's branch current, I(EL1) = the current entering pin 1 (from a through E
+    // to b); no series terminal sense, no voltage source, no F/H is emitted.
+    CHECK_THAT(net, ContainsSubstring(
+        "BL1 0 psi__L1 I=2e+14*((0.001*atan(I(EL1)))-(0))\n"
+        "Rb_L1 psi__L1 0 5e-12\n"
+        "Cpsi_L1 psi__L1 psic__L1 0.001\n"
+        "Rpsis_L1 psic__L1 0 5e-12\n"
+        "EL1 a b psic__L1 0 2e+11\n"));
+    CHECK(net.find("Vsense_") == std::string::npos);
+    CHECK(net.find("Vpsisense_") == std::string::npos);
+    CHECK(net.find("ddt(") == std::string::npos);
     // LTspice branch uses the native attribute with x as the branch current.
     CHECK_THAT(emit(c, CIAS::CircuitSimulator::Ltspice), ContainsSubstring("LL1 a b Flux=0.001*atan(x)"));
 }
@@ -336,7 +348,8 @@ TEST_CASE("sibling current reference i(NAME) maps to I(VNAME)", "[cias]") {
     json src = {{"behavioral", {{"nature", "source"}, {"quantity", "voltage"},
                                 {"across", json::array({"p", "n"})}, {"value", 0.0}}},
                 {"inputs", {{"designRequirements", json::object()}}}};
-    json beh = {{"behavioral", {{"nature", "flux"}, {"expression", "0.002*i(SNS)+0.001*i"}}},
+    json beh = {{"behavioral", {{"nature", "flux"}, {"expression", "0.002*i(SNS)+0.001*i"},
+                                {"variableRange", {{"minimum", -1.0}, {"maximum", 1.0}}}}},
                 {"inputs", {{"designRequirements", json::object()}}}};
     json c = {{"name", "cpl"},
               {"ports", json::array({{{"name", "a"}}, {{"name", "b"}}, {{"name", "x"}}})},
@@ -350,7 +363,7 @@ TEST_CASE("sibling current reference i(NAME) maps to I(VNAME)", "[cias]") {
                                                {{"component", "L1"}, {"pin", "2"}}})}}})}};
     const std::string net = emit(c);
     CHECK_THAT(net, ContainsSubstring("VSNS x"));                      // 0 V ammeter source
-    CHECK_THAT(net, ContainsSubstring("0.002*I(VSNS)+0.001*I(Vsense_L1)"));
+    CHECK_THAT(net, ContainsSubstring("0.002*I(VSNS)+0.001*I(EL1)"));
 }
 
 TEST_CASE("switch nature emits S card with dialect-specific SW model", "[cias]") {
@@ -1298,8 +1311,19 @@ TEST_CASE("magnetic: a measured L(I) curve becomes an odd flux table", "[cias]")
             json{{"inductance", 1e-6}, {"current", 0}},
             json{{"inductance", 9.964e-7}, {"current", 1.75}},
             json{{"inductance", 6e-7}, {"current", 14.3}}})}})));
-    CHECK_THAT(net, ContainsSubstring("Vsense_L1 "));
-    CHECK_THAT(net, ContainsSubstring("V=ddt(pwl(I(Vsense_L1)"));
+    // The flux table is held on a real capacitor (implicit), not V=ddt(pwl(...)), in Norton form. S = 1/L_max:
+    // the table's segment inductances (trapezoid) are 0.9982 uH and 0.7982 uH, so L_max = 0.9982 uH,
+    // S = 1001803.246 A/Wb, Cpsi = L_max; R0 = tau*S/2 = 5.009016e-9, 1/R0 = 199640000.
+    CHECK_THAT(net, ContainsSubstring("BL1 0 psi__L1 I=2e+14*((pwl(I(EL1), -14.3, -1.176426e-05, "));
+    CHECK_THAT(net, ContainsSubstring(
+        "14.3, 1.176426e-05))-(0))\n"
+        "Rb_L1 psi__L1 0 5.009016229e-09\n"
+        "Cpsi_L1 psi__L1 psic__L1 9.982e-07\n"
+        "Rpsis_L1 psic__L1 0 5.009016229e-09\n"
+        "EL1 a b psic__L1 0 199640000\n"));
+    CHECK(net.find("ddt(") == std::string::npos);
+    CHECK(net.find("Vsense_") == std::string::npos);
+    CHECK(net.find("Vpsisense_") == std::string::npos);
     // odd: the negative half mirrors the positive one
     CHECK_THAT(net, ContainsSubstring("-14.3"));
     CHECK_THAT(net, ContainsSubstring("14.3"));
@@ -2049,4 +2073,148 @@ TEST_CASE("diode single-point card: forwardVoltage without forwardVoltageAt is r
         emit(one_diode_circuit(atom({{"forwardVoltage", 1.5}, {"forwardVoltageAt", json::object()}}))); });
     CHECK(reason_of(unreadable) == CIAS::CiasConversionReason::InvalidValue);
     CHECK(field_of(unreadable) == std::optional<std::string>("manufacturerInfo.datasheetInfo.electrical.forwardVoltageAt"));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Generic charge/flux natures on an implicit aux capacitor (follow-up of ABT #3481): ngspice's ddt() is an
+// explicit, lagged finite difference with a zero Jacobian, so these natures hold their state on a real
+// capacitor, in the Norton form of piecewiseLinearCharge (no voltage-source branch carries the capacitor's
+// current). The scale S = 1/(the expression's largest slope over the record's behavioral.variableRange,
+// PEAS-RFC 0008) and the reference f(0) come from evaluating the expression; no stated range is a typed refusal.
+// ─────────────────────────────────────────────────────────────────────────────
+
+namespace {
+// The two-terminal brick; `range` = {minimum, maximum} of the record's variableRange, or none.
+json behavioral_two_terminal(const std::string& nature, const std::string& expression,
+                             std::optional<std::pair<double, double>> range = std::nullopt) {
+    json beh = {{"behavioral", {{"nature", nature}, {"expression", expression}}},
+                {"inputs", {{"designRequirements", json::object()}}}};
+    if (range)
+        beh["behavioral"]["variableRange"] = {{"minimum", range->first}, {"maximum", range->second}};
+    return {{"name", "st"},
+            {"ports", json::array({{{"name", "a"}}, {{"name", "b"}}})},
+            {"components", json::array({{{"name", "X1"}, {"data", beh}}})},
+            {"connections", json::array({pin_port_net("na", "X1", "1", "a"), pin_port_net("nb", "X1", "2", "b")})}};
+}
+std::string emit_x1(const std::string& nature, const std::string& expression, double lo, double hi) {
+    return emit(behavioral_two_terminal(nature, expression, std::make_pair(lo, hi)));
+}
+// The value of element card `name`'s last field (e.g. the capacitance of "Cq_X1 q__X1 qc__X1 <C>").
+double card_value(const std::string& net, const std::string& name) {
+    const size_t at = net.find("\n" + name + " ");
+    REQUIRE(at != std::string::npos);
+    const size_t end = net.find('\n', at + 1);
+    const std::string line = net.substr(at + 1, end - at - 1);
+    return std::stod(line.substr(line.rfind(' ') + 1));
+}
+// True when a card of the deck is a voltage source, F, or H (a branch whose current is an MNA unknown).
+bool has_v_f_h_card(const std::string& net) {
+    std::istringstream in(net);
+    std::string line;
+    while (std::getline(in, line))
+        if (!line.empty() && (line[0] == 'V' || line[0] == 'F' || line[0] == 'H')) return true;
+    return false;
+}
+}  // namespace
+
+TEST_CASE("charge behavioral: ngspice holds Q on an implicit aux capacitor in Norton form, LTspice keeps Q=",
+          "[cias][natures]") {
+    // A linear 2.2 nF charge: S = 1/C, so the aux node carries the terminal voltage exactly and Cq = C.
+    // R0 = tau*S/2 = 1e-14*454545454.5/2 = 2.272727e-6 ohm, S/R0 = 2/tau = 2e14, 1/R0 = 440000.
+    const std::string ng = emit_x1("charge", "2.2n*v", 0.0, 100.0);
+    CHECK_THAT(ng, ContainsSubstring(
+        "BX1 0 q__X1 I=2e+14*((2.2n*V(a,b))-(0))\n"
+        "Rb_X1 q__X1 0 2.272727273e-06\n"
+        "Cq_X1 q__X1 qc__X1 2.2e-09\n"
+        "Rqs_X1 qc__X1 0 2.272727273e-06\n"
+        "GX1 a b qc__X1 0 440000\n"));
+    CHECK(ng.find("ddt(") == std::string::npos);
+    // No voltage-source branch carries the capacitor current: no V, F or H card at all.
+    CHECK_FALSE(has_v_f_h_card(ng));
+    // The own current i of a charge is G's current, dQ/dt = V(qc__X1)/R0. 1n*v + 1e-12*i: every variable takes
+    // the probe value, slope 1.001e-9 (found by the sampled search), S = 1/1.001e-9 V/C, 1/R0 = 2/(tau*S) = 200200.
+    const std::string withI = emit_x1("charge", "1n*v+1e-12*i", -10.0, 10.0);
+    CHECK_THAT(withI, ContainsSubstring("*((1n*V(a,b)+1e-12*(200200"));
+    CHECK_THAT(withI, ContainsSubstring("*V(qc__X1)))-(0))"));
+    CHECK(std::abs(card_value(withI, "Cq_X1") / 1.001e-9 - 1.0) < 1e-8);
+    CHECK(std::abs(card_value(withI, "GX1") / 200200.0 - 1.0) < 1e-8);
+    // The reference is Q(0), so a 'uic' start (aux nodes at 0 V) is consistent: 1n*v + 3n gives q0 = 3n.
+    CHECK_THAT(emit_x1("charge", "1n*v+3n", 0.0, 10.0),
+               ContainsSubstring("BX1 0 q__X1 I=2e+14*((1n*V(a,b)+3n)-(3e-09))\n"));
+    // LTspice needs no range: its native Q= takes the expression as it is.
+    CHECK_THAT(emit(behavioral_two_terminal("charge", "2.2n*v"), CIAS::CircuitSimulator::Ltspice),
+               ContainsSubstring("CX1 a b Q=2.2n*x"));
+}
+
+TEST_CASE("flux behavioral: Norton form with E carrying the inductor current, no V/F/H branch",
+          "[cias][natures]") {
+    // Linear 2 uH on [-5, 5] A: S = 500000 A/Wb, R0 = tau*S/2 = 2.5e-9, 1/R0 = 4e8.
+    const std::string ng = emit_x1("flux", "2u*i", -5.0, 5.0);
+    CHECK_THAT(ng, ContainsSubstring(
+        "BX1 0 psi__X1 I=2e+14*((2u*I(EX1))-(0))\n"
+        "Rb_X1 psi__X1 0 2.5e-09\n"
+        "Cpsi_X1 psi__X1 psic__X1 2e-06\n"
+        "Rpsis_X1 psic__X1 0 2.5e-09\n"
+        "EX1 a b psic__X1 0 400000000\n"));
+    CHECK_FALSE(has_v_f_h_card(ng));
+}
+
+TEST_CASE("flux/charge: S = 1 / the largest slope over the record's stated variableRange", "[cias][natures]") {
+    // Psi(i) = 2 uWb*tanh(i/2) + 0.1 uH*i: L(i) = 1 uH/cosh^2(i/2) + 0.1 uH, largest at i = 0 (1.1 uH). The
+    // range [-3, 10] A has 0 inside, away from its centre and away from a sample of the first pass.
+    CHECK(std::abs(card_value(emit_x1("flux", "2u*tanh(i/2)+0.1u*i", -3.0, 10.0), "Cpsi_X1") / 1.1e-6 - 1.0) < 1e-9);
+    // On [2, 10] A the largest slope is at the low end, L(2) = 1 uH/cosh^2(1) + 0.1 uH.
+    const double l2 = 1e-6 / (std::cosh(1.0) * std::cosh(1.0)) + 1e-7;
+    CHECK(std::abs(card_value(emit_x1("flux", "2u*tanh(i/2)+0.1u*i", 2.0, 10.0), "Cpsi_X1") / l2 - 1.0) < 1e-6);
+    // A narrow peak inside the range is found: C(v) = 0.1 nF + 10 nF/cosh^2((v - 37.3)/0.05) (a 50 mV-wide
+    // bump at 37.3 V on a 0..400 V range, much narrower than a first-pass segment of 0.39 V).
+    const std::string bump = emit_x1("charge", "0.1n*v+10n*0.05*tanh((v-37.3)/0.05)", 0.0, 400.0);
+    CHECK(std::abs(card_value(bump, "Cq_X1") / 10.1e-9 - 1.0) < 1e-5);
+    // An even Q(v) has a slope on a range (the old +-1 secant refused it): 1n*v^2 on [-1, 1] -> 2 nF at the ends.
+    CHECK(std::abs(card_value(emit_x1("charge", "1n*v*v", -1.0, 1.0), "Cq_X1") / 2e-9 - 1.0) < 1e-6);
+}
+
+TEST_CASE("flux/charge expression evaluation: suffixes, operators and functions size the aux node",
+          "[cias][natures]") {
+    // Every term but 2meg*1p*i (2 uH) and 1e-3*abs(i)**2 is 0; on [-1, 1] A the largest slope is
+    // 2e-6 + 2e-3*1 = 2.002 mH, at the ends.
+    const std::string ng = emit_x1("flux",
+        "2meg*1p*i + 0*pow(i,2) + 0*(i>0 ? 1 : 2) + 1e-3*abs(i)**2 + 0*pwr(i,3) + 0*max(i,0)*min(i,0) + 0*u(i)",
+        -1.0, 1.0);
+    CHECK_THAT(ng, ContainsSubstring("BX1 0 psi__X1 I=2e+14*(("));
+    CHECK(std::abs(card_value(ng, "Cpsi_X1") / 2.002e-3 - 1.0) < 1e-6);
+    // A sibling current is probed with the own variable: 0.002*i(SNS) + 0.001*i has the slope of 3 mH.
+    CHECK(std::abs(card_value(emit_x1("flux", "0.002*i(SNS)+0.001*i", -1.0, 1.0), "Cpsi_X1") / 3e-3 - 1.0) < 1e-9);
+}
+
+TEST_CASE("flux/charge: no stated range, no slope, or an expression that cannot be evaluated is a typed refusal",
+          "[cias][natures]") {
+    // The record states no variableRange: VariableRangeNotStated, for both natures; never an assumed range.
+    for (const char* nature : {"charge", "flux"}) {
+        INFO(nature);
+        auto e = catch_error([&] { emit(behavioral_two_terminal(nature, "2.2n*v+2.2n*i")); });
+        CHECK(reason_of(e) == CIAS::CiasConversionReason::VariableRangeNotStated);
+        CHECK(field_of(e) == "behavioral.variableRange");
+    }
+    for (const char* expr : {"1n",               // constant: zero slope on the range
+                             "sqrt(v)*1n",       // not finite inside the range (v < 0)
+                             "1n*v+1n/v",        // not finite at 0, its reference
+                             "1n*foo(v)",        // a function the evaluator does not have
+                             "1n*v*time",        // an identifier that is not a variable of the atom
+                             "1n*(v"}) {         // malformed
+        INFO(expr);
+        auto e = catch_error([&] { emit_x1("charge", expr, -1.0, 1.0); });
+        CHECK(reason_of(e) == CIAS::CiasConversionReason::InvalidValue);
+        CHECK(field_of(e) == "behavioral.expression");
+    }
+    // A stated range must have minimum < maximum (the schema cannot compare the two): InvalidValue.
+    for (const auto& [lo, hi] : {std::make_pair(1.0, 1.0), std::make_pair(2.0, -2.0)}) {
+        INFO(lo << " .. " << hi);
+        auto e = catch_error([&] { emit_x1("flux", "2u*i", lo, hi); });
+        CHECK(reason_of(e) == CIAS::CiasConversionReason::InvalidValue);
+        CHECK(field_of(e) == "behavioral.variableRange");
+    }
+    // LTspice needs no range: its native Q= takes the expression as it is.
+    CHECK_THAT(emit(behavioral_two_terminal("charge", "1n*v*v"), CIAS::CircuitSimulator::Ltspice),
+               ContainsSubstring("CX1 a b Q=1n*x*x"));
 }

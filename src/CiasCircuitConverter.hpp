@@ -18,7 +18,8 @@
 //                       std::invalid_argument, never clamps).
 //                       The two dialects differ in:
 //                       behavioral ternary ((c)?(a):(b) vs if(c,a,b)), flux/charge realization
-//                       (B+ddt()+sense vs native Flux=/Q= attributes), Chan core (closed-form
+//                       (state on a scaled implicit aux capacitor in Norton form vs native Flux=/Q=
+//                       attributes), Chan core (closed-form
 //                       B-H behavioral model vs native Hc/Bs/Br inductor), K-coefficient cap
 //                       (ngspice cannot solve k==1), switch model params (Von/Voff vs Vt/Vh),
 //                       and pwl()->table() rewriting in controlled sources.
