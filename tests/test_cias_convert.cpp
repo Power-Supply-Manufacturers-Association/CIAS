@@ -1653,7 +1653,8 @@ TEST_CASE("piecewiseLinearCharge: voltages must ascend strictly, charges must no
 // ─────────────────────────────────────────────────────────────────────────────
 // Continuous Coss (Alf, 2026-12-08 evening and 2026-12-10): the PEAS piecewiseLinearCapacitance nature.
 // C(v) linear between breakpoints; ngspice: the Norton realisation of piecewiseLinearCharge with the closed-form
-// quadratic Q(v) as a uramp sum, closed so C holds at the end values; LTspice: C ... Q=<same in x>.
+// quadratic Q(v) as two exact pwl() tables, v*pwl(v; C/2) + pwl(v; Q - v*C/2), an extra point beyond each end so C
+// holds at the end values; LTspice: C ... Q=<the uramp sum in x>.
 // Every refusal asserted on its reason enum and field.
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1725,26 +1726,32 @@ const std::vector<std::pair<double, double>> kIpwCoss = {
 
 } // namespace
 
-TEST_CASE("piecewiseLinearCapacitance: ngspice Norton realisation of the closed quadratic Q(v), LTspice Q=<expr in x>",
+TEST_CASE("piecewiseLinearCapacitance: ngspice Norton realisation with Q(v) as two exact pwl tables, LTspice Q=<uramp expr in x>",
           "[cias][plcap]") {
     const json c = pwl_cap_circuit(pwl_cap_points());
     const std::string ng = emit(c);
-    // Q(v) = C_1*(v - v_1) + sum_k (s_k - s_{k-1})/2 * uramp(v - v_k)^2: s = -2e-10 F/V on [0, 10], 0 on [10, 20]
-    // and 0 outside, so the coefficients are -1e-10 at 0 V, +1e-10 at 10 V and 0 at 20 V (no term). C_max = 4 nF:
+    // ngspice: Q(v) = v*pwl(v; C/2) + pwl(v; Q - v*C/2), one extra point beyond each end (span 20 V) holding C.
+    // Worked by hand from C = 4 nF at 0 V, 2 nF at 10 V and 20 V: Q(-20) = -4e-9*20 = -8e-8, Q(0) = 0,
+    // Q(10) = (4+2)/2 nF*10 = 3e-8, Q(20) = 3e-8 + 2e-9*10 = 5e-8, Q(40) = 5e-8 + 2e-9*20 = 9e-8, so
+    // R = Q - v*C/2 is -4e-8, 0, 2e-8, 3e-8, 5e-8 at v = -20, 0, 10, 20, 40; computed in double the last three
+    // come out one unit in the last place high (2.0000000000000004e-08, ...), written round-trip exact. C_max = 4 nF:
     // S = 2.5e8 V/C, R0 = tau*S/2 = 1.25e-6 ohm, S/R0 = 2e14, 1/R0 = 800000, Cq = 4 nF. q0 = Q(0) = 0.
-    const std::string q = "4e-09*(V(d,s)-(0))+(-1e-10)*uramp(V(d,s)-(0))*uramp(V(d,s)-(0))"
-                          "+(1e-10)*uramp(V(d,s)-(10))*uramp(V(d,s)-(10))";
+    const std::string q = "(V(d,s)*pwl(V(d,s), -20,2e-09, 0,2e-09, 10,1e-09, 20,1e-09, 40,1e-09)"
+                          "+pwl(V(d,s), -20,-4e-08, 0,0, 10,2.0000000000000004e-08, 20,3.0000000000000004e-08, "
+                          "40,5.000000000000001e-08))";
     CHECK_THAT(ng, ContainsSubstring(
-        "BCoss 0 q__Coss I=2e+14*((" + q + ")-(0))\n"
+        "BCoss 0 q__Coss I=2e+14*(" + q + "-(0))\n"
         "Rb_Coss q__Coss 0 1.25e-06\n"
         "Cq_Coss q__Coss qc__Coss 4e-09\n"
         "Rqs_Coss qc__Coss 0 1.25e-06\n"
         "GCoss d s qc__Coss 0 800000\n"));
     CHECK(ng.find("ddt(") == std::string::npos);
-    CHECK(ng.find("pwl(") == std::string::npos);
+    CHECK(ng.find("uramp(") == std::string::npos);
     // The range and what the expression does outside it are stated in the deck.
     CHECK_THAT(ng, ContainsSubstring("in [0, 20] V; outside it the expression holds C at the end value "
                                      "(4e-09 F below, 2e-09 F above)"));
+    // LTspice keeps the uramp sum: Q(v) = C_1*(v - v_1) + sum_k (s_k - s_{k-1})/2 * uramp(v - v_k)^2, s = -2e-10 F/V
+    // on [0, 10], 0 on [10, 20] and 0 outside, so the coefficients are -1e-10 at 0 V, +1e-10 at 10 V, none at 20 V.
     const std::string lt = emit(c, CIAS::CircuitSimulator::Ltspice);
     CHECK_THAT(lt, ContainsSubstring("CCoss d s Q=4e-09*(x-(0))+(-1e-10)*uramp(x-(0))*uramp(x-(0))"
                                      "+(1e-10)*uramp(x-(10))*uramp(x-(10))\n"));
@@ -1798,6 +1805,104 @@ TEST_CASE("piecewiseLinearCapacitance: the emitted Q(v) passes through every mea
     // Outside the range (outside the model): C held at C_first below and at C_last above (D4).
     CHECK(std::abs(s.cap(-5.0) / 1.216e-07 - 1.0) < 1e-12);
     CHECK(std::abs(s.cap(600.0) / 1.413e-10 - 1.0) < 1e-6);
+}
+
+// The ngspice card 'BCoss 0 q__Coss I=S*((V(d,s)*pwl(V(d,s), v,c/2, ...)+pwl(V(d,s), v,r, ...))-(q0))' read back as
+// the two tables. ngspice's pwl() extrapolates beyond the end points with the slope of the end segment (the emitter
+// relies on it: the extra point on each side makes both tables continue so that C is held).
+struct TwoTables {
+    std::vector<std::pair<double, double>> half, rest;
+    static double eval(const std::vector<std::pair<double, double>>& t, double v) {
+        size_t k = 1;
+        while (k + 1 < t.size() && v > t[k].first) ++k;
+        const auto& [va, ya] = t[k - 1];
+        const auto& [vb, yb] = t[k];
+        return ya + (yb - ya) / (vb - va) * (v - va);
+    }
+    static double slope(const std::vector<std::pair<double, double>>& t, double v, bool right) {
+        size_t k = 1;
+        while (k + 1 < t.size() && (right ? v >= t[k].first : v > t[k].first)) ++k;
+        return (t[k].second - t[k - 1].second) / (t[k].first - t[k - 1].first);
+    }
+    double q(double v) const { return v * eval(half, v) + eval(rest, v); }
+    // dQ/dv on the segment to the right (or left) of v, analytic: pwl1 + v*pwl1' + pwl2'.
+    double cap(double v, bool right) const {
+        return eval(half, v) + v * slope(half, v, right) + slope(rest, v, right);
+    }
+};
+std::vector<std::pair<double, double>> parse_table(const std::string& text) {
+    static const std::regex pair_re(R"(, ?([^,)]+),([^,)]+))");
+    std::vector<std::pair<double, double>> out;
+    for (auto it = std::sregex_iterator(text.begin(), text.end(), pair_re); it != std::sregex_iterator(); ++it)
+        out.emplace_back(std::stod((*it)[1]), std::stod((*it)[2]));
+    return out;
+}
+TwoTables parse_ngspice_tables(const std::string& deck) {
+    const std::string key = "BCoss 0 q__Coss I=";
+    const size_t at = deck.find(key);
+    if (at == std::string::npos) throw std::runtime_error("no ngspice Coss card");
+    const std::string e = deck.substr(at + key.size(), deck.find('\n', at) - at - key.size());
+    static const std::regex shape(R"(\(\(V\(d,s\)\*pwl\(V\(d,s\)((?:, ?[^,)]+,[^,)]+)+)\)\+pwl\(V\(d,s\)((?:, ?[^,)]+,[^,)]+)+)\)\)-)");
+    std::smatch m;
+    if (!std::regex_search(e, m, shape)) throw std::runtime_error("unexpected ngspice Coss text: " + e);
+    return {parse_table(m[1]), parse_table(m[2])};
+}
+
+TEST_CASE("piecewiseLinearCapacitance: the ngspice two-table Q(v) passes through every measured C and the trapezoid "
+          "charge (IPW60R024CFD7), is the linear-C quadratic between them, and holds C outside the range",
+          "[cias][plcap]") {
+    json pts = json::array();
+    for (const auto& [v, cap] : kIpwCoss) pts.push_back({{"voltage", v}, {"capacitance", cap}});
+    const TwoTables t = parse_ngspice_tables(emit(pwl_cap_circuit(pts)));
+    // One extra point beyond each end: the 28 breakpoints plus two, in both tables.
+    CHECK(t.half.size() == kIpwCoss.size() + 2);
+    CHECK(t.rest.size() == kIpwCoss.size() + 2);
+    // Expected values come from the datasheet points and the trapezoid only: C = the measured C at each breakpoint
+    // (the slope of Q on both sides of it), Q = the running trapezoid sum of the measured C.
+    double qSpan = 0.0;
+    for (size_t k = 1; k < kIpwCoss.size(); ++k)
+        qSpan += (kIpwCoss[k].second + kIpwCoss[k - 1].second) / 2.0 * (kIpwCoss[k].first - kIpwCoss[k - 1].first);
+    double trap = 0.0, worstC = 0.0, worstQ = 0.0;
+    for (size_t k = 0; k < kIpwCoss.size(); ++k) {
+        const auto& [v, cap] = kIpwCoss[k];
+        if (k > 0) trap += (cap + kIpwCoss[k - 1].second) / 2.0 * (v - kIpwCoss[k - 1].first);
+        if (k > 0) worstC = std::max(worstC, std::abs(t.cap(v, false) / cap - 1.0));   // arriving from the left
+        if (k + 1 < kIpwCoss.size()) worstC = std::max(worstC, std::abs(t.cap(v, true) / cap - 1.0));   // leaving
+        worstQ = std::max(worstQ, std::abs(t.q(v) - trap) / qSpan);
+    }
+    INFO("max |C/C_meas - 1| = " << worstC << ", max |Q - trapezoid| / Q span = " << worstQ);
+    CHECK(worstC < 1e-9);
+    CHECK(worstQ < 1e-10);
+    // Between breakpoints C is linear in v and Q is the trapezoid up to that v: at 1/4, 1/2 and 3/4 of every
+    // segment, C = the linear interpolation of the measured C and Q = Q(left) + (C(left) + C(v))/2 * (v - left).
+    double worstMidC = 0.0, worstMidQ = 0.0, qLeft = 0.0;
+    for (size_t k = 1; k < kIpwCoss.size(); ++k) {
+        const auto& [va, ca] = kIpwCoss[k - 1];
+        const auto& [vb, cb] = kIpwCoss[k];
+        for (double f : {0.25, 0.5, 0.75}) {
+            const double v = va + f * (vb - va), cv = ca + f * (cb - ca);
+            worstMidC = std::max(worstMidC, std::abs(t.cap(v, true) / cv - 1.0));
+            worstMidQ = std::max(worstMidQ, std::abs(t.q(v) - (qLeft + (ca + cv) / 2.0 * (v - va))) / qSpan);
+        }
+        qLeft += (ca + cb) / 2.0 * (vb - va);
+    }
+    INFO("between breakpoints: max |C/C_lin - 1| = " << worstMidC << ", max |Q - trapezoid| / Q span = " << worstMidQ);
+    CHECK(worstMidC < 1e-9);
+    CHECK(worstMidQ < 1e-10);
+    // The 0.32 V cliff segment: at its middle C is the mean of its ends.
+    CHECK(std::abs(t.cap((21.83 + 22.15) / 2.0, true) / ((2.101e-08 + 3.01e-09) / 2.0) - 1.0) < 1e-9);
+    // Outside the range (outside the model): C held at C_first below and C_last above, in the extra segment and
+    // beyond it (extrapolation), with Q continuing as Q(end) + C_end * (v - v_end).
+    const double vFirst = kIpwCoss.front().first, vLast = kIpwCoss.back().first;
+    const double cFirst = kIpwCoss.front().second, cLast = kIpwCoss.back().second;
+    for (double v : {-5.0, -400.0, -1000.0}) {
+        CHECK(std::abs(t.cap(v, true) / cFirst - 1.0) < 1e-9);
+        CHECK(std::abs(t.q(v) - (0.0 + cFirst * (v - vFirst))) / qSpan < 1e-10);
+    }
+    for (double v : {600.0, 800.0, 2000.0}) {
+        CHECK(std::abs(t.cap(v, true) / cLast - 1.0) < 1e-6);
+        CHECK(std::abs(t.q(v) - (qSpan + cLast * (v - vLast))) / qSpan < 1e-10);
+    }
 }
 
 TEST_CASE("piecewiseLinearCapacitance: the charge reference is Q(0) inside the range, else 0 at the first point",

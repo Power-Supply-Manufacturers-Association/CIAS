@@ -2097,10 +2097,11 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                 //   below v_1 every uramp is 0 and C holds at C_1. Q(v_1) = 0, and the charge difference between
                 //   two breakpoints is the trapezoid of their capacitances, as the atom states.
                 //   ngspice: the Norton realisation of piecewiseLinearCharge (emit_norton_charge, every reason
-                //   given in that branch) with this Q(v) in place of pwl(); S = 1/C_max, C_max = the largest
+                //   given in that branch) with this Q(v) written as two exact pwl() tables, v*pwl(v; C/2) +
+                //   pwl(v; Q - v*C/2) (see below), in place of the pwl() charge table; S = 1/C_max, C_max = the largest
                 //   breakpoint capacitance (C is linear between breakpoints, so it is the largest C anywhere in
                 //   the range); q0 = Q(0) when 0 V is inside the range, otherwise Q(v_1) = 0.
-                //   LTspice: C<name> n1 n2 Q=<the same expression in x>. Checked against the LTspice
+                //   LTspice: C<name> n1 n2 Q=<the uramp expression above in x>. Checked against the LTspice
                 //   documentation only (C with Q= takes an expression in x; uramp() is a behavioral function);
                 //   never run in LTspice here.
                 //   Each square is written uramp(..)*uramp(..), not ^2, so the derivative is the product rule
@@ -2186,7 +2187,27 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                             qk += (ca + cb) / 2.0 * (vb - va);
                         }
                     }
-                    emit_norton_charge(body, c.name, n1, n2, "(" + q + ")", cMax, q0);
+                    // The same Q(v) as two exact pwl() tables instead of the uramp sum (ngspice evaluates every
+                    // term of the sum, and of its derivative, at every load; pwl() is a binary search):
+                    //   Q(v) = v*C(v)/2 + R(v).  On a segment C is linear with slope s, so (v*C/2)'' = s = Q'':
+                    //   R = Q - v*C/2 is linear on every segment and continuous, hence a pwl() table itself.
+                    // One extra point beyond each end (C held) makes both tables extrapolate with C constant (D4).
+                    const double span = vc.back().first - vc.front().first;
+                    std::string half, rest;
+                    auto add = [&](double v, double cap, double qv) {
+                        half += ", " + num17(v) + "," + num17(cap / 2.0);
+                        rest += ", " + num17(v) + "," + num17(qv - v * cap / 2.0);
+                    };
+                    double qk = 0.0;
+                    add(vc.front().first - span, vc.front().second, -vc.front().second * span);
+                    for (size_t k = 0; k < n; ++k) {
+                        if (k > 0)
+                            qk += (vc[k].second + vc[k - 1].second) / 2.0 * (vc[k].first - vc[k - 1].first);
+                        add(vc[k].first, vc[k].second, qk);
+                    }
+                    add(vc.back().first + span, vc.back().second, qk + vc.back().second * span);
+                    emit_norton_charge(body, c.name, n1, n2,
+                                       "(" + x + "*pwl(" + x + half + ")+pwl(" + x + rest + "))", cMax, q0);
                 }
             }
             else if (nature == "piecewiseLinearDiode") {
