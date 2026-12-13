@@ -28,6 +28,13 @@ namespace CIAS {
 // also faster than 1e-13 s on the slow decks (cllc 235 s vs 250 s, pshb 18.6 s vs 23.4 s), same Vout.
 constexpr double kPwlChargeTau = 1e-14;
 
+// ohm: the resistor a 0 ohm part (or a 0 ohm winding resistance) is written as, for the simulators that take no R = 0:
+// 1 uV per A, the solver's own voltage tolerance. Not smaller: the matrix holds this conductance on the same diagonal as
+// the real ones, and a double keeps 16 digits. At 1e-12 ohm (1e12 S) the last digit is 1e-4 S, so each time step rounds
+// the charge of a strapped capacitor, and the error adds up (PMP21274: a 1 uF supply strapped to a logic pin drifted from
+// 7.6 V to 9.3 V in 25 ms). At 1e-6 ohm (1e6 S) the last digit is 1e-10 S.
+constexpr double kZeroOhmRealization = 1e-6;
+
 namespace {
 
 std::string num(double v) {
@@ -877,9 +884,9 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
             double r = *rv;
             // A 0 Ohm resistor is a short (e.g. a dc-0 ammeter source we mapped to R).
             // LTspice rejects R=0 ("Resistance must not be zero") and ngspice's handling is
-            // version-dependent; emit a negligible value instead (electrically a short, far
-            // below any modelled impedance). Realization workaround, not a data default.
-            if (r == 0.0) r = 1e-12;
+            // version-dependent; emit a negligible value instead (kZeroOhmRealization,
+            // electrically a short). Realization workaround, not a data default.
+            if (r == 0.0) r = kZeroOhmRealization;
             body << "R" << c.name << " " << node_of(c.name, "1") << " " << node_of(c.name, "2")
                  << " " << num(r);
             // Temperature coefficients ride the card when the part states them, and are
@@ -2594,7 +2601,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                         // atom (LTspice rejects R=0), not a data default.
                         const std::string nInt = c.name + "__w" + idx;
                         double r = rs[i];
-                        if (r == 0.0) r = 1e-12;
+                        if (r == 0.0) r = kZeroOhmRealization;
                         body << "R" << c.name << "_" << idx << " " << nStart << " " << nInt
                              << " " << num(r) << "\n";
                         lTop = nInt;
