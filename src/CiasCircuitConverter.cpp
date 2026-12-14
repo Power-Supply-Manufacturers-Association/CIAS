@@ -1722,10 +1722,13 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                         if (shape == "sawtooth")      { tr = period - eps; tf = eps; pw = 0.0; }
                         else if (shape == "triangle") { tr = period / 2.0; tf = period / 2.0; pw = 0.0; }
                         else /* square */             { tr = eps; tf = eps; pw = duty * period; }
+                        // The times in full precision: tr + tf must be the period. Rounded to 10 digits the
+                        // ramp ends a fraction of a femtosecond beside the period edge; ngspice keeps both as
+                        // breakpoints, starts with a tenth of the gap (3e-17 s) and cannot converge there.
                         body << "V" << c.name << " " << outP << " " << outM << " PULSE("
-                             << num(off) << " " << num(off + amp) << " " << num(td) << " "
-                             << num(tr) << " " << num(tf) << " " << num(pw) << " "
-                             << num(period) << ")\n";
+                             << num(off) << " " << num(off + amp) << " " << num17(td) << " "
+                             << num17(tr) << " " << num17(tf) << " " << num17(pw) << " "
+                             << num17(period) << ")\n";
                     }
                 } else {
                     // VCO -> canonical phase-accumulator template: behavioral current source

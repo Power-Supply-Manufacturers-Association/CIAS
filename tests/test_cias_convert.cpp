@@ -657,6 +657,20 @@ json samplehold_circuit(json behavioral) {
 
 } // namespace
 
+TEST_CASE("oscillator sawtooth: the printed rise and fall end on the printed period", "[cias][tbas][edges]") {
+    // PMP11422, PMP8673, PMP21112, PMP21277: with 10 digits they missed it by 1e-16 to 4e-16 s.
+    for (const double period : {3.333333333333e-06, 2.511111111111e-06, 6.711111111111e-06, 4.055555555556e-06}) {
+        const std::string saw = emit(osc_circuit(
+            {{"shape", "sawtooth"}, {"frequency", 1.0 / period}, {"amplitude", 1.0}, {"offset", 0.0}}));
+        const auto at = saw.find("VOSC op om PULSE(");
+        REQUIRE(at != std::string::npos);
+        std::istringstream is(saw.substr(at + std::string("VOSC op om PULSE(").size()));
+        double v1 = 0, v2 = 0, td = 0, tr = 0, tf = 0, pw = 0, per = 0;
+        REQUIRE(is >> v1 >> v2 >> td >> tr >> tf >> pw >> per);
+        CHECK(std::abs(tr + tf + pw - per) <= 1e-20);
+    }
+}
+
 TEST_CASE("oscillator fixed sawtooth/triangle/square emit PULSE per span convention", "[cias][tbas]") {
     // sawtooth 100 kHz, amplitude 1, offset 0: rise = T - eps, fall = eps (eps = T/1000).
     const std::string saw = emit(osc_circuit(
