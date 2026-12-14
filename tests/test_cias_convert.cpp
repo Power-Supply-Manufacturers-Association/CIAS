@@ -90,7 +90,7 @@ TEST_CASE("dimensionWithTolerance resolves min/max mean when nominal absent", "[
 TEST_CASE("0-ohm resistor maps to the negligible-value realization", "[cias]") {
     json c = rc_circuit();
     c["components"][0]["data"]["inputs"]["designRequirements"]["resistance"] = {{"nominal", 0.0}};
-    CHECK_THAT(emit(c), ContainsSubstring("RR1 in out 1e-12"));
+    CHECK_THAT(emit(c), ContainsSubstring("RR1 in out 1e-06"));
 }
 
 TEST_CASE("diode emits its spiceModel verbatim — no datasheet fabrication", "[cias]") {
@@ -523,7 +523,7 @@ TEST_CASE("coupledInductors 3-winding: seriesResistance nodes, k values, M=0 pai
     CHECK_THAT(net, ContainsSubstring("RPF_2 a2 PF__w2 0.005"));
     CHECK_THAT(net, ContainsSubstring("LPF_2 PF__w2 b2 4e-07"));
     // 0 Ohm entry -> the documented negligible-value realization (same as the 0-ohm resistor).
-    CHECK_THAT(net, ContainsSubstring("RPF_3 a3 PF__w3 1e-12"));
+    CHECK_THAT(net, ContainsSubstring("RPF_3 a3 PF__w3 1e-06"));
     CHECK_THAT(net, ContainsSubstring("LPF_3 PF__w3 b3 9e-07"));
     CHECK_THAT(net, ContainsSubstring("KPF_1_2 LPF_1 LPF_2 0.15"));
     CHECK_THAT(net, ContainsSubstring("KPF_2_3 LPF_2 LPF_3 0.1"));
