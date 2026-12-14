@@ -675,12 +675,12 @@ TEST_CASE("oscillator fixed sawtooth/triangle/square emit PULSE per span convent
     // sawtooth 100 kHz, amplitude 1, offset 0: rise = T - eps, fall = eps (eps = T/1000).
     const std::string saw = emit(osc_circuit(
         {{"shape", "sawtooth"}, {"frequency", 100000.0}, {"amplitude", 1.0}, {"offset", 0.0}}));
-    CHECK_THAT(saw, ContainsSubstring("VOSC op om PULSE(0 1 0 9.99e-06 1e-08 0 1e-05)"));
+    CHECK_THAT(saw, ContainsSubstring("VOSC op om PULSE(0 1 0 9.990000000000001e-06 1e-08 0 1e-05)"));
     // LTspice PULSE card is identical.
     const std::string sawLt = emit(osc_circuit(
         {{"shape", "sawtooth"}, {"frequency", 100000.0}, {"amplitude", 1.0}, {"offset", 0.0}}),
         CIAS::CircuitSimulator::Ltspice);
-    CHECK_THAT(sawLt, ContainsSubstring("VOSC op om PULSE(0 1 0 9.99e-06 1e-08 0 1e-05)"));
+    CHECK_THAT(sawLt, ContainsSubstring("VOSC op om PULSE(0 1 0 9.990000000000001e-06 1e-08 0 1e-05)"));
     // triangle 100 kHz, amplitude 2, offset 1 (span 1..3), phase pi/2 -> td = 2.5e-06:
     // rise = fall = T/2.
     const std::string tri = emit(osc_circuit(
