@@ -2111,7 +2111,9 @@ TEST_CASE("diode modelParams {is, n, rs} is the forward card; C_j, TT and BV sti
                       {"datasheetInfo", {{"electrical", {{"forwardVoltage", 1.5}, {"forwardVoltageAt", 10.0},
                                                          {"reverseVoltage", 1200.0},
                                                          {"junctionCapacitance", 50e-12},
-                                                         {"reverseRecoveryTime", 2e-8}}},
+                                                         // SAS shape since Alf ruling 218: dimensionWithTolerance
+                                                         // (same value as the old bare 2e-8, typical -> nominal).
+                                                         {"reverseRecoveryTime", {{"nominal", 2e-8}}}}},
                                          {"modelParams", mp}}}}}}}}}};
     };
     const std::string net = emit(one_diode_circuit(atom({{"is", 1.53e-9}, {"n", 1.988}, {"rs", 0.0371}})));
@@ -2372,5 +2374,36 @@ TEST_CASE("an integratedDriver mosfet is refused with IntegratedDriverNoGate", "
         const std::string net = emit(fet_circuit(with_interface("externalGate")));
         CHECK_THAT(net, ContainsSubstring("SQ1 d s g s SW_Q1\n"));
         CHECK_THAT(net, ContainsSubstring(".model SW_Q1 SW(Vt=3.1 Vh=0.5 Ron=0.155 Roff=1e6)"));
+    }
+}
+
+// ═══ Alf ruling 218 (2026-12-23, ABT #3049): SAS switching / recovery times are dimensionWithTolerance ═══
+TEST_CASE("diode reverseRecoveryTime: {maximum} only resolves to TT; present without a bound is refused",
+          "[cias][diodecard][trr]") {
+    auto atom = [](json trr, bool withCard) {
+        json elec = {{"forwardVoltage", 1.5}, {"forwardVoltageAt", 10.0}, {"reverseRecoveryTime", trr}};
+        json ds = {{"electrical", elec}};
+        if (withCard) ds["modelParams"] = {{"is", 1.53e-9}, {"n", 1.988}, {"rs", 0.0371}};
+        return json{{"semiconductor", {{"diode", {{"manufacturerInfo", {{"name", "Vendor"},
+                      {"datasheetInfo", ds}}}}}}}};
+    };
+    for (bool withCard : {true, false}) {
+        INFO("modelParams card: " << withCard);
+        // A value printed only in the MAX column ({maximum}) resolves to that maximum.
+        CHECK_THAT(emit(one_diode_circuit(atom({{"maximum", 4e-9}}, withCard))), ContainsSubstring(" TT=4e-09"));
+        // min/typ/max: the typical (nominal) is used.
+        CHECK_THAT(emit(one_diode_circuit(atom({{"minimum", 1e-9}, {"nominal", 3e-9}, {"maximum", 5e-9}}, withCard))),
+                   ContainsSubstring(" TT=3e-09"));
+        // Present but no bound: refused, never a card without TT.
+        for (const json& bad : {json::object(), json{{"nominal", "fast"}}, json("4 ns")}) {
+            INFO("trr = " << bad.dump());
+            const auto e = catch_error([&] { emit(one_diode_circuit(atom(bad, withCard))); });
+            CHECK(reason_of(e) == CIAS::CiasConversionReason::InvalidValue);
+            CHECK(field_of(e) == std::optional<std::string>("manufacturerInfo.datasheetInfo.electrical.reverseRecoveryTime"));
+        }
+        // Absent stays absent: no TT, no refusal.
+        json none = atom({{"nominal", 1e-9}}, withCard);
+        none["semiconductor"]["diode"]["manufacturerInfo"]["datasheetInfo"]["electrical"].erase("reverseRecoveryTime");
+        CHECK_THAT(emit(one_diode_circuit(none)), !ContainsSubstring("TT="));
     }
 }

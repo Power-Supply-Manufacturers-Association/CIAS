@@ -1032,10 +1032,24 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                     && dev.at("manufacturerInfo").at("datasheetInfo").is_object()
                     && dev.at("manufacturerInfo").at("datasheetInfo").contains("electrical"))
                     elec = &dev.at("manufacturerInfo").at("datasheetInfo").at("electrical");
+                // Absent stays absent (nullopt). A value that is PRESENT but resolves to no number (a
+                // dimensionWithTolerance with no nominal/minimum/maximum, a string, ...) is refused with
+                // InvalidValue naming the field: it is never dropped silently (e.g. a diode's TT from
+                // reverseRecoveryTime, SAS switching times as dimensionWithTolerance, Alf ruling 218).
+                // A {maximum}-only value resolves to that maximum (PEAS resolver, NOMINAL preference).
                 auto optnum = [&](const char* key) -> std::optional<double> {
                     if (!elec || !elec->contains(key)) return std::nullopt;
-                    try { return PEAS::resolve_dimensional_values(elec->at(key)); }
-                    catch (const std::exception&) { return std::nullopt; }
+                    const json& v = elec->at(key);
+                    const bool resolvable = v.is_number()
+                        || (v.is_object() && ((v.contains("nominal") && v.at("nominal").is_number())
+                                              || (v.contains("minimum") && v.at("minimum").is_number())
+                                              || (v.contains("maximum") && v.at("maximum").is_number())));
+                    if (!resolvable)
+                        throw CiasConversionError(CiasConversionReason::InvalidValue,
+                            std::string("manufacturerInfo.datasheetInfo.electrical.") + key,
+                            "CiasCircuitConverter: '" + c.name + "' electrical." + key +
+                            " is present but has no numeric value (nominal/minimum/maximum)");
+                    return PEAS::resolve_dimensional_values(v);
                 };
                 if (devKey == "mosfet") {
                     check_pins(c.name, "mosfet", {"drain", "gate", "source"});
@@ -1151,12 +1165,8 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                         const double Vt = 0.025852;   // ngspice 27 °C thermal voltage
                         // The test current belongs to the forward voltage: a Vf without its I_F is not a
                         // point on the curve, and no assumed current stands in for it (MissingField).
+                        // (A present-but-unresolvable forwardVoltageAt is refused inside optnum, InvalidValue.)
                         const auto i0opt = optnum("forwardVoltageAt");
-                        if (!i0opt && elec->contains("forwardVoltageAt"))
-                            throw CiasConversionError(CiasConversionReason::InvalidValue,
-                                "manufacturerInfo.datasheetInfo.electrical.forwardVoltageAt",
-                                "CiasCircuitConverter: diode '" + c.name + "' forwardVoltageAt has no numeric "
-                                "value (nominal/minimum/maximum)");
                         if (!i0opt)
                             throw CiasConversionError(CiasConversionReason::MissingField,
                                 "manufacturerInfo.datasheetInfo.electrical.forwardVoltageAt",
