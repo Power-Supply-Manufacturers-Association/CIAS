@@ -34,9 +34,13 @@ enum class CiasConversionReason {
     UnsupportedSimulator,     // a target simulator with no emitter (NL5, Simba, Plecs)
     BreakpointsNotMonotonic,  // a breakpoint table whose abscissa is not strictly ascending or whose
                               // ordinate breaks its stated monotonicity (piecewiseLinearCharge)
-    VariableRangeNotStated    // an expression-defined charge/flux nature emitted for ngspice whose record
+    VariableRangeNotStated,   // an expression-defined charge/flux nature emitted for ngspice whose record
                               // states no behavioral.variableRange (PEAS-RFC 0008): its implicit
                               // realization is scaled by the expression's maximum slope over that range
+    IntegratedDriverNoGate    // a MOSFET whose SAS part.gateInterface is 'integratedDriver' (ruling 216,
+                              // 2026-12-22): the gate driver is inside the package and the part has no
+                              // gate pin, so no gate-driven switch (S or M element) can be emitted for it;
+                              // field = manufacturerInfo.datasheetInfo.part.gateInterface
 };
 
 class CiasConversionError : public std::runtime_error {

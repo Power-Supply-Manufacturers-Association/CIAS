@@ -198,6 +198,28 @@ std::string bjt_model_card(const std::string& model, const json& dev, const json
 //     per-die part without a package subType is not one switch);
 //   - a seed (no manufacturerInfo): inputs.designRequirements.channel.
 enum class MosfetChannel { N, P };
+// Ruling 216 (2026-12-22): a MOSFET whose datasheetInfo.part.gateInterface is 'integratedDriver' has its gate
+// driver inside the package and no gate pin. Every MOSFET this emitter writes (the S switch from V_GS(th), or the
+// M element of a .model card) is driven from a gate node, so such a record is refused with IntegratedDriverNoGate
+// before any gate field is read. A value other than the two SAS defines is InvalidValue; absent = external gate.
+void refuse_integrated_driver(const json& dev, const std::string& comp) {
+    if (!dev.is_object() || !dev.contains("manufacturerInfo") || !dev.at("manufacturerInfo").is_object()) return;
+    const json& mi = dev.at("manufacturerInfo");
+    if (!mi.contains("datasheetInfo") || !mi.at("datasheetInfo").is_object()) return;
+    const json& ds = mi.at("datasheetInfo");
+    if (!ds.contains("part") || !ds.at("part").is_object() || !ds.at("part").contains("gateInterface")) return;
+    const std::string f = "manufacturerInfo.datasheetInfo.part.gateInterface";
+    const json& gi = ds.at("part").at("gateInterface");
+    if (gi == "integratedDriver")
+        throw CiasConversionError(CiasConversionReason::IntegratedDriverNoGate, f,
+            "CiasCircuitConverter: mosfet '" + comp + "' has an integrated gate driver (part.gateInterface "
+            "'integratedDriver'): it has no gate pin, so no gate-driven switch can be emitted for it");
+    if (gi != "externalGate")
+        throw CiasConversionError(CiasConversionReason::InvalidValue, f,
+            "CiasCircuitConverter: mosfet '" + comp + "' part.gateInterface " + gi.dump() +
+            " is neither 'externalGate' nor 'integratedDriver'");
+}
+
 MosfetChannel mosfet_channel(const json& dev, const json& doc, const std::string& comp) {
     const std::string who = "CiasCircuitConverter: mosfet '" + comp + "'";
     std::string channel, field;
@@ -995,6 +1017,7 @@ std::string CiasCircuitConverter::emit_peas_cards(const CiasCircuit& circuit, Sp
                     "CiasCircuitConverter: semiconductor '" + c.name +
                     "' has no diode/mosfet/igbt/bjt body");
             const json& dev = semi.at(devKey);
+            if (devKey == "mosfet") refuse_integrated_driver(dev, c.name);
             if (!dev.contains("spiceModel")) {
                 // NO spiceModel → build the SPICE model from the device's electrical block (the ron/
                 // vth/Vf SAS carries for an ideal OR a requirements-realized part), NOT from a per-part

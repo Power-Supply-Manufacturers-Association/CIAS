@@ -2337,3 +2337,40 @@ TEST_CASE("flux/charge: no stated range, no slope, or an expression that cannot 
     CHECK_THAT(emit(behavioral_two_terminal("charge", "1n*v*v"), CIAS::CircuitSimulator::Ltspice),
                ContainsSubstring("CX1 a b Q=1n*x*x"));
 }
+
+// Ruling 216 (2026-12-22, ABT #3049): an integrated-driver MOSFET (SAS part.gateInterface 'integratedDriver', e.g.
+// TI LMG3624) has no gate pin; the emitter refuses it with the typed reason IntegratedDriverNoGate naming
+// part.gateInterface, before it reads a V_GS(th) (the record has none) and also when it carries a .model card.
+TEST_CASE("an integratedDriver mosfet is refused with IntegratedDriverNoGate", "[cias][gateInterface][ruling216]") {
+    auto with_interface = [](const char* gi) {
+        json dev = fet_part("nChannel", 3.1, 0.155);
+        auto& ds = dev["semiconductor"]["mosfet"]["manufacturerInfo"]["datasheetInfo"];
+        ds["part"]["gateInterface"] = gi;
+        return dev;
+    };
+    SECTION("no V_GS(th) printed: refused on the interface, not as a missing threshold") {
+        json dev = with_interface("integratedDriver");
+        dev["semiconductor"]["mosfet"]["manufacturerInfo"]["datasheetInfo"]["electrical"].erase("gateThresholdVoltage");
+        check_refused(dev, CIAS::CiasConversionReason::IntegratedDriverNoGate,
+                      "manufacturerInfo.datasheetInfo.part.gateInterface");
+    }
+    SECTION("a V_GS(th) stored beside it does not make a gate pin") {
+        check_refused(with_interface("integratedDriver"), CIAS::CiasConversionReason::IntegratedDriverNoGate,
+                      "manufacturerInfo.datasheetInfo.part.gateInterface");
+    }
+    SECTION("a .model card does not make a gate pin either") {
+        json dev = with_interface("integratedDriver");
+        dev["semiconductor"]["mosfet"]["spiceModel"] = {{"modelType", "VDMOS"}, {"parameters", {{"vto", 1.7}}}};
+        check_refused(dev, CIAS::CiasConversionReason::IntegratedDriverNoGate,
+                      "manufacturerInfo.datasheetInfo.part.gateInterface");
+    }
+    SECTION("an unknown interface value is InvalidValue") {
+        check_refused(with_interface("cascode"), CIAS::CiasConversionReason::InvalidValue,
+                      "manufacturerInfo.datasheetInfo.part.gateInterface");
+    }
+    SECTION("externalGate keeps the gate-driven switch from its own V_GS(th)") {
+        const std::string net = emit(fet_circuit(with_interface("externalGate")));
+        CHECK_THAT(net, ContainsSubstring("SQ1 d s g s SW_Q1\n"));
+        CHECK_THAT(net, ContainsSubstring(".model SW_Q1 SW(Vt=3.1 Vh=0.5 Ron=0.155 Roff=1e6)"));
+    }
+}
