@@ -1433,6 +1433,27 @@ TEST_CASE("datasheet junction capacitance without a stated bias is the zero-bias
     CHECK(std::abs(card_param(net, "CJO") / 50e-12 - 1.0) < 1e-8);
 }
 
+TEST_CASE("datasheet junction capacitance is a dimensionWithTolerance, resolved by the PEAS resolver", "[cias][cj]") {
+    // SAS diode.json electrical.junctionCapacitance: typical in nominal, a MAX-only value as {"maximum": x}.
+    auto diode = [](json cj) {
+        return json{{"semiconductor", {{"diode", {{"manufacturerInfo", {{"name", "Vendor"},
+                      {"datasheetInfo", {{"electrical", {{"forwardVoltage", 1.0},
+                                                         {"forwardVoltageAt", 8.0},
+                                                         {"junctionCapacitance", cj},
+                                                         {"junctionCapacitanceVr", 4.0}}}}}}}}}}}};
+    };
+    for (const auto& [cj, want] : std::vector<std::pair<json, double>>{
+             {json{{"nominal", 70e-12}}, 70e-12},
+             {json{{"maximum", 90e-12}}, 90e-12},
+             {json{{"minimum", 50e-12}, {"nominal", 70e-12}, {"maximum", 90e-12}}, 70e-12}}) {
+        INFO(cj.dump());
+        CHECK(std::abs(cj_at_reverse_bias(emit(one_diode_circuit(diode(cj))), 4.0) / want - 1.0) < 1e-8);
+    }
+    // An object with no bound, or a non-positive resolved value, is refused.
+    CHECK_THROWS(emit(one_diode_circuit(diode(json::object()))));
+    CHECK_THROWS(emit(one_diode_circuit(diode(json{{"nominal", -5e-12}}))));
+}
+
 TEST_CASE("no stated junction capacitance emits no CJO", "[cias][cj]") {
     json diode = {{"semiconductor", {{"diode", json::object()}}},
                   {"inputs", {{"designRequirements", {{"deviceType", "diode"}}}}}};

@@ -75,7 +75,22 @@ std::optional<StatedJunctionCapacitance> read_junction_capacitance(const json& b
                                      key + " is not a number: " + v.dump());
         return v.get<double>();
     };
-    const auto cj = number("junctionCapacitance");
+    // A datasheet electrical.junctionCapacitance is a PEAS dimensionWithTolerance (SAS diode.json): resolved
+    // with the PEAS resolver (typical first, then the mid-range, then the one printed bound), as the SPICE
+    // card models the typical part. The design requirement stays a plain number (SAS designRequirements).
+    auto capacitance = [&]() -> std::optional<double> {
+        const char* key = "junctionCapacitance";
+        if (!block.contains(key)) return std::nullopt;
+        const json& v = block.at(key);
+        if (vrRequired || !v.is_object()) return number(key);
+        try {
+            return PEAS::resolve_dimensional_values(v);
+        } catch (const std::exception&) {
+            throw CiasConversionError(CiasConversionReason::InvalidValue, where + "." + key, "CiasCircuitConverter: diode '" + comp + "' " + where +
+                                     "." + key + " has no minimum/nominal/maximum: " + v.dump());
+        }
+    };
+    const auto cj = capacitance();
     const auto vr = number("junctionCapacitanceVr");
     if (!cj) return std::nullopt;
     if (!(*cj > 0.0) || !std::isfinite(*cj))
