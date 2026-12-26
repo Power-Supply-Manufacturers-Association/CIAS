@@ -1,4 +1,4 @@
-"""CIAS component URI grammar (schemas/CIAS.json $defs.component.properties.data.oneOf[1]).
+"""CIAS component URI grammar (schemas/CIAS.json $defs.component.properties.data.oneOf[1], the PEAS partUri).
 
 The optional second key '&manufacturer=<exact manufacturerInfo.name>' (approved 2026-12-10) binds one record when
 several manufacturers state one part number. Validated with the real sibling registry: the PSMA workspace layout
@@ -75,3 +75,14 @@ def test_uri_rejected(uri):
 def test_example_validates():
     for p in sorted((REPO / "examples").glob("*.json")):
         BRICK.validate(json.loads(p.read_text()))
+
+
+def test_schema_version_accepted_and_checked():
+    brick = json.loads((REPO / "examples" / "rectifier_by_uri.json").read_text())
+    BRICK.validate({**brick, "schemaVersion": "1.0.0"})
+    assert list(BRICK.iter_errors({**brick, "schemaVersion": "one"}))
+
+
+def test_brick_unknown_key_rejected():
+    brick = json.loads((REPO / "examples" / "rectifier_by_uri.json").read_text())
+    assert list(BRICK.iter_errors({**brick, "notAKey": 1}))

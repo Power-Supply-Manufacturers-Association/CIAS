@@ -1025,6 +1025,14 @@ TEST_CASE("a brick without provenance does not grow a null one", "[cias][provena
     CHECK_FALSE(out.contains("provenance"));
 }
 
+TEST_CASE("a brick round-trips its schemaVersion, and grows none", "[cias][schemaVersion]") {
+    json brick = json::parse(R"json({"name":"v","ports":[{"name":"a"}],"components":[],
+      "connections":[]})json");
+    CHECK_FALSE(CIAS::CiasCircuit::from_json(brick).to_json().contains("schemaVersion"));
+    brick["schemaVersion"] = "1.2.3";
+    CHECK(CIAS::CiasCircuit::from_json(brick).to_json().at("schemaVersion") == "1.2.3");
+}
+
 TEST_CASE("an unresolved catalogue URI says so, and names itself", "[cias][uri]") {
     // Legal CIAS, not corruption: it simply has to be resolved before emission. The old
     // message ("has no PEAS data object") read like the brick was broken.

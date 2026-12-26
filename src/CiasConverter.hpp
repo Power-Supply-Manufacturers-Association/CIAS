@@ -9,6 +9,7 @@
 // were schema-illegal and have been removed — LTspice library extraction lives in the
 // Heimdall pipeline as an internal format, see the ABT brief there).
 
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -93,6 +94,9 @@ struct CiasCircuit {
     // mirror, deliberately: an opaque passthrough cannot drift from the PEAS definition
     // CIAS $refs, whereas a typed copy would have to be kept in sync by hand.
     json provenance = nullptr;
+    // Optional release of the CIAS schemas the brick conforms to (CIAS.json `schemaVersion`).
+    // Carried so that loading and re-saving a brick does not drop it.
+    std::optional<std::string> schemaVersion;
 
     static CiasCircuit from_json(const json& j);
     json to_json() const;

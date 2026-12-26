@@ -44,6 +44,7 @@ CiasCircuit CiasCircuit::from_json(const json& j) {
     }
 
     if (j.contains("provenance")) circuit.provenance = j.at("provenance");
+    if (j.contains("schemaVersion")) circuit.schemaVersion = j.at("schemaVersion").get<std::string>();
 
     return circuit;
 }
@@ -91,6 +92,7 @@ json CiasCircuit::to_json() const {
     // Emit only when present: CIAS.json has no default for `provenance`, and writing an
     // explicit null would turn "this brick has no trail" into "its trail is null".
     if (!provenance.is_null()) j["provenance"] = provenance;
+    if (schemaVersion) j["schemaVersion"] = *schemaVersion;
 
     return j;
 }
