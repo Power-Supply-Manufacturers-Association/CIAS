@@ -7,7 +7,7 @@ name = "PyCIAS"
 version = "0.1.0"
 description = "Python bindings for CIAS (Circuit Agnostic Structure) conversion"
 readme = "README.md"
-license = {text = "Apache-2.0"}
+license = {text = "MIT"}
 authors = [{name = "OpenMagnetics Contributors"}]
 requires-python = ">=3.8"
 dependencies = []

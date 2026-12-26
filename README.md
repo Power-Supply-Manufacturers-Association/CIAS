@@ -67,4 +67,4 @@ CIAS bricks are validated structurally against `schemas/CIAS.json`, and for refe
 
 ## License
 
-Apache-2.0 — see [LICENSE.md](LICENSE.md).
+MIT — see [LICENSE](LICENSE).
